@@ -1,0 +1,9 @@
+node_modules/
+.svelte-kit/
+build/
+.venv-qwen/
+.venv-qwen-bootstrap/
+.local-tts/
+artifacts/
+src-tauri/target/
+__pycache__/
