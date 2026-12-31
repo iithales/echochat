@@ -7,7 +7,7 @@ import { readOllamaReply } from "$lib/ollama-stream";
 import { nativeChatBody, type ChatEvent } from "$lib/chat-transport";
 import { SpeechStream, type SpeechStage } from "$lib/speech-stream";
 import { VoiceInput, type VoiceState, type RecordingEvent } from "$lib/voice-input";
-import { speechPlan, type ReplyMode } from "$lib/reply-policy";
+import { createSpeechBudget, speechPlan, TRUNCATED_REPLY_NOTICE, type ReplyMode } from "$lib/reply-policy";
 
 const memory = new ChatMemory();
 let snapshot = $state<ChatSnapshot | null>(null);
@@ -191,7 +191,6 @@ async function recognize(voiceQuestion?: string) {
     }
 	let turn: ChatTurn | undefined;
 	let finalRecordPrepared = false;
-	const startedAt = performance.now();
 	let firstText = true;
 	let firstTextMs: number | undefined;
 	try {
@@ -212,36 +211,53 @@ async function recognize(voiceQuestion?: string) {
 		if (!voiceQuestion) content = "";
 		if (stopRequested) return;
 		const chatStartedAt = performance.now();
+		const speechBudget = createSpeechBudget();
 		const result = await askai(request, controller.signal, text => {
 			if (controller.signal.aborted) return;
-			if (firstText && text) {
-				firstTextMs = performance.now() - chatStartedAt;
-				console.log(`[reply] 首次收到文字 ${(performance.now() - startedAt).toFixed(0)} ms`);
-				firstText = false;
-                if (mode === "voice") startSpeech();
-			}
 			answer += text;
+			if (firstText && answer.trim()) {
+				firstTextMs = performance.now() - chatStartedAt;
+				firstText = false;
+				if (mode === "voice") startSpeech();
+			}
+			if (mode === "voice" && speech) {
+				const allowed = speechBudget.take(text);
+				if (allowed) speech.push(allowed);
+			}
 		});
 		const timing = { ...result.timing, firstTextMs, textCompleteMs: performance.now() - chatStartedAt };
 		if (stopRequested) return;
 		if (!answer.trim()) throw new Error(result.truncated
 			? "已达到生成长度上限，尚未生成有效回答；请缩小问题范围后重试"
 			: "没有收到文字回答");
-		// Commit the complete text before speech: stopping playback or a TTS
-		// error must not lose a successfully generated answer.
+		// Commit the complete text before waiting on playback: stopping playback
+		// or a TTS error must not lose a successfully generated answer.
 		unsaved = { turnId: turn.id, answer, status: result.truncated ? "truncated" : "complete" };
 		finalRecordPrepared = true;
 		await saveAnswer().catch(error => { errorMessage = `回答未保存，请重试保存：${String(error)}`; });
 		if (result.truncated) notice = "回答达到生成长度上限，已标记为未完整，不用于后续上下文。";
 		if (stopRequested) return;
-        const plan = speechPlan(answer, mode, result.truncated);
-        if (plan.notice) notice = [notice, plan.notice].filter(Boolean).join(" ");
-        if (plan.text) {
-            phase = "speaking";
-            startSpeech();
-            speech!.push(plan.text);
-            await speech!.finish(timing);
-        }
+		if (mode === "voice") {
+			if (speechBudget.overflowed) {
+				notice = [notice, "回答超出单次朗读长度，完整文字已保留，余下内容请查看屏幕。"].filter(Boolean).join(" ");
+			}
+			if (speech) {
+				phase = "speaking";
+				if (result.truncated && speechBudget.used === 0) {
+					speech.push(TRUNCATED_REPLY_NOTICE);
+				}
+				await speech.finish(timing);
+			} else {
+				const plan = speechPlan(answer, mode, result.truncated);
+				if (plan.notice) notice = [notice, plan.notice].filter(Boolean).join(" ");
+				if (plan.text) {
+					phase = "speaking";
+					startSpeech();
+					speech!.push(plan.text);
+					await speech!.finish(timing);
+				}
+			}
+		}
 	} catch (error) {
 		if (!stopRequested) {
 			const reason = speech?.error ?? error;

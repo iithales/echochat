@@ -4,7 +4,7 @@ import { SpeechStream } from "../src/lib/speech-stream.ts";
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-test("Qwen sends one complete reply and stopping discards unsent text", async () => {
+test("Qwen streams coalesced chunks before finish and stopping discards unsent text", async () => {
     const calls = [];
     const invoke = async (command, args) => {
         calls.push({ command, args });
@@ -13,10 +13,10 @@ test("Qwen sends one complete reply and stopping discards unsent text", async ()
     const speech = new SpeechStream(invoke, error => assert.fail(String(error)), "qwen");
     for (const text of "你好，世界🙂。") speech.push(text);
     await delay(40);
-    assert.equal(calls.length, 1);
+    assert.deepEqual(calls.map(c => c.command), ["start_speech", "append_speech"]);
+    assert.equal(calls[1].args.text, "你好，世界🙂。");
     await speech.finish();
     assert.deepEqual(calls.map(c => c.command), ["start_speech", "append_speech", "finish_speech"]);
-    assert.equal(calls[1].args.text, "你好，世界🙂。");
     const stopped = new SpeechStream(invoke, error => assert.fail(String(error)), "qwen");
     stopped.push("不要朗读"); await stopped.stop(); await stopped.finish();
     assert.equal(calls.filter(c => c.command === "append_speech").length, 1);

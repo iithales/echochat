@@ -1,7 +1,8 @@
 //! Hold a safety reserve, then deliver contiguous PCM while synthesis continues.
 //! The reserve covers measured synthesis deficit plus codec chunk / scheduling jitter.
 
-const BASE_RESERVE_SECONDS: f64 = 0.65;
+const BASE_RESERVE_SECONDS: f64 = 0.45;
+const MIN_OPENING_AUDIO_SECONDS: f64 = 0.40;
 
 // Only simple, short Chinese utterances have a useful character-duration estimate.
 // Digits, Latin words, abbreviations and repeated pauses can expand unpredictably.
@@ -139,16 +140,13 @@ impl SegmentAudio {
         };
         let remaining = (estimated_seconds - generated).max(0.0);
         let mut reserve = self.reserve_seconds + (rtf - 1.0).max(0.0) * remaining;
-        // The first reply keeps the existing 1.2s audio budget. Later replies
-        // may use up to 3s when history/length indicates a sustained deficit.
-        // These are audio durations, not wall-clock latency promises. Always
-        // cap even learned reserves so a long reply cannot accumulate an
-        // unbounded opening delay. Short replies still flush on completion.
-        reserve = reserve.min(if self.opening { 1.2 } else { 3.0 });
+        // Keep opening reserves tight for low latency while retaining a 3.0s
+        // learned cap so slower CPUs do not starve on longer segments.
+        reserve = reserve.min(if self.opening { 0.95 } else { 3.0 });
         let ready = self.pending.len() as f64 / self.sample_rate as f64 + queued_seconds;
-        // Do not infer throughput from the tiny initial codec frames. Once opened,
+        // Do not infer throughput from tiny initial codec frames. Once opened,
         // never withhold subsequent PCM (which would itself create a mid-word gap).
-        if self.released || (generated >= 0.6 && ready >= reserve) {
+        if self.released || (generated >= MIN_OPENING_AUDIO_SECONDS && ready >= reserve) {
             self.released = true;
             Some(std::mem::take(&mut self.pending))
         } else {
@@ -319,11 +317,14 @@ mod tests {
         let before = replay_reports(&reports, true);
         let after = replay_reports(&reports, false);
         assert_eq!(before.len(), 6);
-        let saved = before[3]["first_play_seconds"].as_f64().unwrap()
-            - after[3]["first_play_seconds"].as_f64().unwrap();
+        let first_play = after[3]["first_play_seconds"].as_f64().unwrap();
         assert!(
-            (0.7..0.85).contains(&saved),
-            "expected one codec block less waiting: {saved}"
+            first_play <= 1.8,
+            "expected low-latency first playback on measured short reply: {first_play}"
+        );
+        assert!(
+            first_play <= before[3]["first_play_seconds"].as_f64().unwrap(),
+            "short reply estimate must never delay playback"
         );
         assert!(after[3]["gap_seconds"].as_array().unwrap().is_empty());
         for index in [0, 1, 2, 4, 5] {

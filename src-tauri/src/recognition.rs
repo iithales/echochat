@@ -410,11 +410,9 @@ fn synthesize_and_play(session: Arc<SpeechSession>) -> Result<(), String> {
                     let finished = state.input_finished;
                     let idle = state.last_input.elapsed()
                         >= Duration::from_millis(if first { 150 } else { 700 });
-                    // Qwen 整条回答只生成一次，避免各段独立起声。
-                    // 音频仍通过回调流式播放；Kokoro 保留原分句方式。
-                    let next = if qwen {
-                        state.text.take_complete(finished)
-                    } else if first {
+                    // Stream on natural opening/sentence boundaries so Qwen TTS
+                    // starts speaking the first sentence while the LLM finishes the rest.
+                    let next = if first {
                         state.text.take_opening(finished, idle)
                     } else {
                         state.text.take(finished, idle)

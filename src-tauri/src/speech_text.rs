@@ -30,15 +30,6 @@ impl SpeechText {
         self.take_with_limits(1, 6, 32, finished, idle)
     }
 
-    // One answer is one acoustic sequence. Wait only for text completion;
-    // the native worker still streams PCM while synthesizing this text.
-    pub(crate) fn take_complete(&mut self, finished: bool) -> Option<String> {
-        if !finished || self.pending.is_empty() {
-            return None;
-        }
-        Some(self.pending.drain(..).collect())
-    }
-
     fn take_with_limits(
         &mut self,
         minimum: usize,

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { speechPlan, MAX_SPEECH_BYTES, LONG_REPLY_NOTICE, TRUNCATED_REPLY_NOTICE } from '../src/lib/reply-policy.ts';
+import { createSpeechBudget, speechPlan, MAX_SPEECH_BYTES, LONG_REPLY_NOTICE, TRUNCATED_REPLY_NOTICE } from '../src/lib/reply-policy.ts';
 import { chatRequest } from '../src/lib/chat-request.ts';
 
 test('speech boundaries count UTF-8 bytes and preserve the complete original answer', () => {
@@ -30,4 +30,14 @@ test('reply modes change output budget and instructions while preserving user qu
     assert.deepEqual(voice.messages.slice(1), text.messages.slice(1));
     assert.match(voice.messages[0].content, /120个汉字/);
     assert.doesNotMatch(text.messages[0].content, /120个汉字/);
+});
+
+test('createSpeechBudget streams chunks up to MAX_SPEECH_BYTES and stops cleanly on overflow', () => {
+    const budget = createSpeechBudget(10);
+    assert.equal(budget.take('你好'), '你好');
+    assert.equal(budget.used, 6);
+    assert.equal(budget.overflowed, false);
+    assert.equal(budget.take('世界'), '');
+    assert.equal(budget.overflowed, true);
+    assert.equal(budget.take('a'), '');
 });

@@ -19,13 +19,11 @@ export class SpeechStream {
     private stopped = false;
     private ended = false;
     private stopping: Promise<void> | undefined;
-    private wholeReply: boolean;
     private eventsClosed = false;
     error: unknown;
 
     constructor(invoke: Invoke, onError: (error: unknown) => void, engine?: "kokoro" | "qwen", events?: SpeechEvents) {
         this.invoke = invoke;
-        this.wholeReply = engine === "qwen";
         this.onError = onError;
         if (events) {
             // Each session owns its channel, including events arriving before startup resolves.
@@ -43,8 +41,6 @@ export class SpeechStream {
     push(text: string) {
         if (this.stopped || this.ended || this.error !== undefined) return;
         this.pending += text;
-        // Qwen synthesizes one complete answer; avoid IPC for every token.
-        if (this.wholeReply) return;
         if (this.timer === undefined) {
             this.timer = setTimeout(() => this.flush(), 25);
         }
