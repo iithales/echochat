@@ -5,7 +5,6 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
-#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -13,9 +12,14 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #ifdef __linux__
 #include <chrono>
-#include <unistd.h>
 #endif
 
 struct RuntimeLog {
@@ -69,6 +73,7 @@ struct AudioState {
 };
 
 static std::mutex output_mutex;
+static FILE *proto_out = nullptr;
 
 static bool is_cancelled(void *user) {
     return static_cast<RequestState *>(user)->cancelled.load();
@@ -76,8 +81,8 @@ static bool is_cancelled(void *user) {
 
 static void emit_done() {
     std::lock_guard<std::mutex> lock(output_mutex);
-    std::puts("{\"done\":true}");
-    std::fflush(stdout);
+    std::fputs("{\"done\":true}\n", proto_out);
+    std::fflush(proto_out);
 }
 
 static bool emit_audio(const float *samples, int count, void *user) {
@@ -86,25 +91,60 @@ static bool emit_audio(const float *samples, int count, void *user) {
     if (count <= 0) return true;
     audio.emitted_samples += static_cast<size_t>(count);
     std::lock_guard<std::mutex> lock(output_mutex);
-    std::printf("{\"samples\":%d,\"sample_rate\":24000}\n", count);
-    return std::fwrite(samples, sizeof(float), count, stdout) == static_cast<size_t>(count)
-        && std::fflush(stdout) == 0;
+    std::fprintf(proto_out, "{\"samples\":%d,\"sample_rate\":24000}\n", count);
+    return std::fwrite(samples, sizeof(float), count, proto_out) == static_cast<size_t>(count)
+        && std::fflush(proto_out) == 0;
 }
 
-static void error(const char *message) {
+static void emit_ready(const std::string &device) {
     std::lock_guard<std::mutex> lock(output_mutex);
     yyjson_mut_doc *doc = yyjson_mut_doc_new(nullptr);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
-    yyjson_mut_obj_add_str(doc, root, "error", message);
+    yyjson_mut_obj_add_bool(doc, root, "ready", true);
+    yyjson_mut_obj_add_uint(doc, root, "protocol", 2);
+    yyjson_mut_obj_add_str(doc, root, "device", device.c_str());
     char *json = yyjson_mut_write(doc, 0, nullptr);
-    if (json) { std::puts(json); std::free(json); }
-    std::fflush(stdout);
+    if (json) {
+        std::fputs(json, proto_out);
+        std::fputc('\n', proto_out);
+        std::free(json);
+    }
+    std::fflush(proto_out);
+    yyjson_mut_doc_free(doc);
+}
+
+static void error(const char *message) {
+    const char *safe_message = (message && *message) ? message : "unknown error";
+    std::lock_guard<std::mutex> lock(output_mutex);
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "error", safe_message);
+    char *json = yyjson_mut_write(doc, 0, nullptr);
+    if (json) {
+        std::fputs(json, proto_out);
+        std::fputc('\n', proto_out);
+        std::free(json);
+    }
+    std::fflush(proto_out);
     yyjson_mut_doc_free(doc);
 }
 
 int main(int argc, char **argv) {
     if (argc < 3 || argc > 4) { std::fprintf(stderr, "usage: worker MODEL_DIR SPEAKER [DEVICE]\n"); return 2; }
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+    proto_out = stdout;
+#else
+    // Isolate binary/JSON protocol output from stray stdout prints in native backends.
+    int proto_fd = dup(STDOUT_FILENO);
+    if (proto_fd >= 0) {
+        dup2(STDERR_FILENO, STDOUT_FILENO);
+        proto_out = fdopen(proto_fd, "wb");
+    }
+    if (!proto_out) proto_out = stdout;
+#endif
 #ifdef __linux__
     const auto parent = getppid();
     // PR_SET_PDEATHSIG follows the spawning Linux thread, which can be a
@@ -140,18 +180,20 @@ int main(int argc, char **argv) {
         std::string gpu_err = qt_last_error() ? qt_last_error() : "unknown error";
         std::fprintf(stderr, "[Load] device=%s failed (%s); falling back to CPU\n",
                      requested_device.c_str(), gpu_err.c_str());
-        if (log.file) {
-            std::fprintf(log.file, "%lld [Load] device=%s failed (%s); fallback=CPU\n",
-                         static_cast<long long>(std::time(nullptr)), requested_device.c_str(), gpu_err.c_str());
-            std::fflush(log.file);
+        {
+            std::lock_guard<std::mutex> lock(log.mutex);
+            if (log.file) {
+                std::fprintf(log.file, "%lld [Load] device=%s failed (%s); fallback=CPU\n",
+                             static_cast<long long>(std::time(nullptr)), requested_device.c_str(), gpu_err.c_str());
+                std::fflush(log.file);
+            }
         }
         requested_device = "CPU";
         init.device = "CPU";
         ctx = qt_init(&init);
     }
     if (!ctx) { error(qt_last_error()); return 1; }
-    std::printf("{\"ready\":true,\"protocol\":2,\"device\":\"%s\"}\n", requested_device.c_str());
-    std::fflush(stdout);
+    emit_ready(requested_device);
     RequestState request;
     std::thread synthesizer([&] {
         while (true) {
@@ -211,8 +253,8 @@ int main(int argc, char **argv) {
             lock.unlock();
             {
                 std::lock_guard<std::mutex> output_lock(output_mutex);
-                std::printf("{\"cancelled\":%llu}\n", static_cast<unsigned long long>(id));
-                std::fflush(stdout);
+                std::fprintf(proto_out, "{\"cancelled\":%llu}\n", static_cast<unsigned long long>(id));
+                std::fflush(proto_out);
             }
             yyjson_doc_free(doc);
             continue;

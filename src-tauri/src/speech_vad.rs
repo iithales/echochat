@@ -20,6 +20,7 @@ impl UtteranceDetector {
             .map(std::path::PathBuf::from)
             .or_else(|| {
                 std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
                     .map(|home| std::path::PathBuf::from(home).join("models/silero_vad.onnx"))
             })
             .ok_or("无法确定人声检测模型路径，请设置 ECHOCHAT_VAD_MODEL")?;

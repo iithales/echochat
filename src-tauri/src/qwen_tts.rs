@@ -139,6 +139,7 @@ impl Worker {
             .map(PathBuf::from)
             .or_else(|| {
                 std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
                     .map(|home| PathBuf::from(home).join("models/Qwen3-TTS-1.7B-CustomVoice-GGUF"))
             })
             .ok_or("无法确定本地语音模型目录，请设置 ECHOCHAT_TTS_MODEL")?;
@@ -146,9 +147,15 @@ impl Worker {
         // Check inside the worker lock, immediately before each cold start,
         // including explicit preloads and retries after a worker failure.
         check_model_memory(&model)?;
-        let mut command = Command::new(binary);
-        command.arg(model).arg(speaker);
-        command.current_dir(root);
+        let mut command = Command::new(&binary);
+        command.arg(&model).arg(&speaker);
+        // Only bind cwd to the repo root when it actually exists (dev builds);
+        // packaged binaries may run on machines without the build host path.
+        if root.is_dir() {
+            command.current_dir(&root);
+        } else if let Some(parent) = binary.parent().filter(|p| p.is_dir()) {
+            command.current_dir(parent);
+        }
         Self::from_command(&mut command)
     }
 
@@ -335,7 +342,12 @@ pub(crate) fn start_idle_cleanup() {
     std::thread::spawn(|| loop {
         std::thread::sleep(Duration::from_secs(30));
         let busy = crate::recognition::is_active() || crate::speech_input::is_active();
-        if let Ok(mut slot) = WORKER.try_lock() {
+        let slot = match WORKER.try_lock() {
+            Ok(slot) => Some(slot),
+            Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        if let Some(mut slot) = slot {
             let available = std::fs::read_to_string("/proc/meminfo").ok()
                 .and_then(|info| available_memory(&info));
             let configured = std::env::var("ECHOCHAT_TTS_IDLE_SECONDS").ok();
@@ -343,6 +355,12 @@ pub(crate) fn start_idle_cleanup() {
             cleanup_idle_worker(&mut slot, busy, Instant::now(), timeout);
         }
     });
+}
+
+/// Terminate any resident TTS worker cleanly when the desktop application exits.
+pub(crate) fn shutdown() {
+    let mut slot = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = None;
 }
 
 #[cfg(test)]

@@ -170,18 +170,30 @@ impl SpeechSession {
         state.result = Some(result);
         self.changed.notify_all();
     }
+
+    fn is_finished(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .result
+            .is_some()
+    }
 }
 
 static SPEECH: Mutex<Option<Arc<SpeechSession>>> = Mutex::new(None);
 pub(crate) fn is_active() -> bool {
-    SPEECH.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    SPEECH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|session| !session.is_finished())
 }
 static NEXT_SESSION: AtomicUsize = AtomicUsize::new(1);
 
 #[derive(Clone, PartialEq, Eq)]
 struct PacingKey {
     engine: SpeechEngine,
-    settings: [Option<std::ffi::OsString>; 4],
+    settings: [Option<std::ffi::OsString>; 5],
 }
 
 impl PacingKey {
@@ -193,6 +205,7 @@ impl PacingKey {
                 "ECHOCHAT_TTS_SPEAKER",
                 "ECHOCHAT_TTS_WORKER",
                 "ECHOCHAT_TTS_THREADS",
+                "ECHOCHAT_QWEN_DEVICE",
             ]
             .map(std::env::var_os),
         }
@@ -268,7 +281,7 @@ fn start_session(
 ) -> Result<usize, String> {
     let session = {
         let mut active = SPEECH.lock().unwrap_or_else(|e| e.into_inner());
-        if active.is_some() {
+        if active.as_ref().is_some_and(|s| !s.is_finished()) {
             return Err("正在朗读，请等待结束或停止当前朗读".into());
         }
         let mut session = SpeechSession::new(
@@ -605,7 +618,15 @@ fn queue_audio(
 }
 
 fn create_tts() -> Result<OfflineTts, String> {
-    let model_dir = "/home/thales/models/kokoro-multi-lang-v1_1";
+    let model_path = std::env::var_os("ECHOCHAT_KOKORO_MODEL")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|home| std::path::PathBuf::from(home).join("models/kokoro-multi-lang-v1_1"))
+        })
+        .ok_or("无法确定 Kokoro 模型目录，请设置 ECHOCHAT_KOKORO_MODEL")?;
+    let model_dir = model_path.to_string_lossy();
     for filename in [
         "model.onnx",
         "voices.bin",
@@ -616,7 +637,7 @@ fn create_tts() -> Result<OfflineTts, String> {
         "phone-zh.fst",
         "number-zh.fst",
     ] {
-        let path = std::path::Path::new(model_dir).join(filename);
+        let path = model_path.join(filename);
         if !path.is_file() {
             return Err(format!("缺少 Kokoro 模型文件：{}", path.display()));
         }
@@ -763,5 +784,18 @@ mod tests {
             Some("新回复")
         );
         *SPEECH.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn finished_uncollected_session_is_inactive_and_does_not_lock_out_new_sessions() {
+        let finished = Arc::new(SpeechSession::new(2001, SpeechEngine::Qwen));
+        finished.complete(Err("模拟异常退出".into()));
+        *SPEECH.lock().unwrap() = Some(finished);
+        assert!(!is_active());
+        {
+            let mut active = SPEECH.lock().unwrap();
+            assert!(!active.as_ref().is_some_and(|s| !s.is_finished()));
+            *active = None;
+        }
     }
 }

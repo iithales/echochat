@@ -532,10 +532,12 @@ fn create_recognizer() -> Result<OnlineRecognizer, String> {
     let root = std::env::var_os("ECHOCHAT_ASR_MODEL")
         .map(std::path::PathBuf::from)
         .or_else(|| {
-            std::env::var_os("HOME").map(|home| {
-                std::path::PathBuf::from(home)
-                    .join("models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20")
-            })
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|home| {
+                    std::path::PathBuf::from(home)
+                        .join("models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20")
+                })
         })
         .ok_or("无法确定识别模型目录，请设置 ECHOCHAT_ASR_MODEL")?;
     let path = |name: &str| -> Result<Option<String>, String> {
@@ -604,6 +606,21 @@ fn transcribe(samples: &[f32], rate: u32, cancelled: &AtomicBool) -> Result<Stri
     Ok(text)
 }
 
+/// Stop and release any active microphone capture on application exit.
+pub(crate) fn shutdown() {
+    let removed = RECORDING.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(recording) = removed {
+        recording.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+struct RecordingGuard(usize);
+impl Drop for RecordingGuard {
+    fn drop(&mut self) {
+        remove_recording(self.0);
+    }
+}
+
 /// Retains the existing command name, now consuming a real microphone capture.
 #[tauri::command]
 pub async fn transcribe_wav(recording_id: usize) -> Result<String, String> {
@@ -627,6 +644,7 @@ pub async fn transcribe_wav(recording_id: usize) -> Result<String, String> {
                 recording.cancelled.clone(),
             )
         };
+        let _guard = RecordingGuard(recording_id);
         drop(stream);
         let started = Instant::now();
         let result = {
