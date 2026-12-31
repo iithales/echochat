@@ -31,9 +31,10 @@ let days = $state(3);
 let hours = $state(0);
 let minutes = $state(0);
 let settingsOpen = $state(false);
-let silenceMs = $state(1200);
+let silenceMs = $state(800);
 let replyMode = $state<ReplyMode>("voice");
 let settingsInitialized = false;
+let lastRefreshAt = 0;
 let messagesElement: HTMLDivElement;
 let followMessages = $state(true);
 let voiceState = $state<VoiceState>({ phase: "idle", speaking: false });
@@ -69,6 +70,7 @@ function applySnapshot(next: ChatSnapshot, resetOlder = false) {
 
 async function refresh() {
 	applySnapshot(await invoke<ChatSnapshot>("chat_snapshot"));
+	lastRefreshAt = Date.now();
 }
 
 async function databaseAction(action: () => Promise<void>) {
@@ -122,7 +124,10 @@ async function saveRetention() {
 
 onMount(() => {
     let disposed = false;
-    try { silenceMs = localStorage.getItem("echochat.silenceMs") === "800" ? 800 : 1200; } catch {}
+    try {
+        const saved = Number(localStorage.getItem("echochat.silenceMs"));
+        silenceMs = saved === 600 || saved === 800 || saved === 1200 ? saved : 800;
+    } catch {}
     try { replyMode = localStorage.getItem("echochat.replyMode") === "text" ? "text" : "voice"; } catch {}
 	void refresh().catch(error => { errorMessage = `加载聊天记录失败：${String(error)}`; })
 		.finally(() => { databaseBusy = false; });
@@ -194,9 +199,13 @@ async function recognize(voiceQuestion?: string) {
 	let firstText = true;
 	let firstTextMs: number | undefined;
 	try {
-		// Refresh the bounded cache and expire old records immediately before
-		// building a request, including after sleep/resume or a long idle period.
-		await refresh();
+		// Refresh if the cached snapshot may be stale (e.g., after sleep/idle),
+		// otherwise proceed straight to LLM inference for minimal voice latency.
+		if (Date.now() - lastRefreshAt > 5000) {
+			await refresh();
+		} else {
+			memory.prune();
+		}
 		if (stopRequested) return;
 		const history = memory.completed();
         // Calls always answer aloud; the selector controls typed questions.
@@ -284,7 +293,10 @@ async function recognize(voiceQuestion?: string) {
 async function startVoice() {
 	if (locked || !snapshot) return;
 	errorMessage = ""; notice = ""; settingsOpen = false;
-    await voiceInput.start(silenceMs);
+	// Warm the local TTS worker in the background once the user explicitly
+	// starts a voice call, avoiding first-turn cold-start wait.
+	void invoke("prepare_speech", { engine: "qwen" }).catch(() => {});
+	await voiceInput.start(silenceMs);
 }
 
 function saveVoicePreference() {
@@ -376,7 +388,8 @@ function dateLabel(time: number) { return new Date(time).toLocaleString("zh-CN",
             </label>
             <label class="voice-preference">说完后等待
                 <select aria-label="说完后等待" bind:value={silenceMs} onchange={saveVoicePreference} disabled={locked}>
-                    <option value={800}>0.8 秒 · 快速响应</option>
+                    <option value={600}>0.6 秒 · 极速响应</option>
+                    <option value={800}>0.8 秒 · 快速响应（推荐）</option>
                     <option value={1200}>1.2 秒 · 允许更长停顿</option>
                 </select>
             </label>

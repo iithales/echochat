@@ -16,7 +16,7 @@ export class VoiceInput {
     private opening: Promise<number> | undefined;
     private state: VoiceState = { phase: "idle", speaking: false };
     private disposed = false;
-    private silenceMs = 1200;
+    private silenceMs = 800;
     private channel: EventChannel | undefined;
     private createChannel: (() => EventChannel) | undefined;
     private invoke: Invoke;
@@ -50,9 +50,9 @@ export class VoiceInput {
         }, delay);
     }
 
-    async start(silenceMs = 1200) {
+    async start(silenceMs = 800) {
         if (this.disposed || this.state.phase !== "idle") return;
-        this.silenceMs = silenceMs === 800 ? 800 : 1200;
+        this.silenceMs = silenceMs === 600 || silenceMs === 800 || silenceMs === 1200 ? silenceMs : 800;
         await this.listen(++this.generation);
     }
 
@@ -125,7 +125,7 @@ export class VoiceInput {
             if (text) await this.onText(text);
             if (!this.current(generation)) return;
             // Allow the speaker's acoustic tail to settle before reopening the microphone.
-            this.schedule(generation, () => this.listen(generation), 400);
+            this.schedule(generation, () => this.listen(generation), 250);
         } catch (error) {
             await this.fail(generation, error);
         }

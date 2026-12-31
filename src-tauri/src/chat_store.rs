@@ -138,21 +138,45 @@ impl ChatStore {
 
     fn prune(&mut self, now: i64) -> Result<()> {
         let cutoff = now.saturating_sub(self.retention()? * 1000);
+        // Fast read-only check avoids opening a write transaction when nothing expired.
+        let has_expired: bool = self
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_turns WHERE created_at <= ?1)
+                 OR EXISTS(
+                     SELECT 1 FROM chat_sessions WHERE updated_at <= ?1
+                     AND NOT EXISTS (SELECT 1 FROM chat_turns WHERE session_id=chat_sessions.id)
+                 )",
+                [cutoff],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        if !has_expired {
+            return Ok(());
+        }
         let tx = self.connection.transaction().map_err(db_error)?;
-        tx.execute("DELETE FROM chat_turns WHERE created_at <= ?1", [cutoff])
+        let deleted_turns = tx
+            .execute("DELETE FROM chat_turns WHERE created_at <= ?1", [cutoff])
             .map_err(db_error)?;
         // Drop expired empty sessions, including their old titles. Active selection
         // is cleared by the FK, and the next snapshot creates a fresh session.
-        tx.execute(
-            "DELETE FROM chat_sessions WHERE updated_at <= ?1
+        let deleted_sessions = tx
+            .execute(
+                "DELETE FROM chat_sessions WHERE updated_at <= ?1
             AND NOT EXISTS (SELECT 1 FROM chat_turns WHERE session_id=chat_sessions.id)",
-            [cutoff],
-        )
-        .map_err(db_error)?;
+                [cutoff],
+            )
+            .map_err(db_error)?;
         // A title must not retain an expired question from a still-active session.
-        tx.execute("UPDATE chat_sessions SET title = COALESCE(
+        if deleted_turns > 0 || deleted_sessions > 0 {
+            tx.execute(
+                "UPDATE chat_sessions SET title = COALESCE(
             (SELECT substr(question, 1, 32) FROM chat_turns WHERE session_id=chat_sessions.id ORDER BY id LIMIT 1),
-            '新对话')", []).map_err(db_error)?;
+            '新对话')",
+                [],
+            )
+            .map_err(db_error)?;
+        }
         tx.commit().map_err(db_error)
     }
 
@@ -214,6 +238,10 @@ impl ChatStore {
 
     fn snapshot(&mut self, now: i64) -> Result<Snapshot> {
         self.prune(now)?;
+        self.snapshot_without_prune(now)
+    }
+
+    fn snapshot_without_prune(&mut self, now: i64) -> Result<Snapshot> {
         let session_id = match self.active_id()? {
             Some(id) => id,
             None => self.create_session(now)?,
@@ -265,7 +293,7 @@ impl ChatStore {
                 [session_id],
             )
             .map_err(db_error)?;
-        self.snapshot(now)
+        self.snapshot_without_prune(now)
     }
 
     fn set_retention(&mut self, seconds: i64, now: i64) -> Result<Snapshot> {
@@ -399,7 +427,7 @@ pub async fn chat_new_session(state: tauri::State<'_, ChatState>) -> Result<Snap
         let now = now_ms();
         s.prune(now)?;
         s.create_session(now)?;
-        s.snapshot(now)
+        s.snapshot_without_prune(now)
     })
     .await
 }

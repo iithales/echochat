@@ -40,7 +40,7 @@ test('one call automatically sends multiple utterances, waiting for playback bef
     assert.equal(h.states.at(-1).phase, 'replying');
     await advance(t, 5000);
     assert.equal(h.calls.filter(c => c.command === 'start_recording').length, 1);
-    playback.resolve(); await flush(); await advance(t, 400);
+    playback.resolve(); await flush(); await advance(t, 250);
     assert.equal(h.states.at(-1).phase, 'recording');
     h.utterances.push('继续聊');
     await advance(t, 200);
@@ -52,9 +52,11 @@ test('one call automatically sends multiple utterances, waiting for playback bef
 test('selected pause duration is retained for every turn of a call', async t => {
     const h = harness(t);
     await h.voice.start(1200);
-    h.utterances.push('你好'); await advance(t, 200); await advance(t, 400);
+    h.utterances.push('你好'); await advance(t, 200); await advance(t, 250);
     assert.deepEqual(h.calls.filter(c => c.command === 'start_recording').map(c => c.args.silenceMs), [1200, 1200]);
-    await h.voice.cancel(); await h.voice.start(800);
+    await h.voice.cancel(); await h.voice.start(600);
+    assert.equal(h.calls.filter(c => c.command === 'start_recording').at(-1).args.silenceMs, 600);
+    await h.voice.cancel(); await h.voice.start();
     assert.equal(h.calls.filter(c => c.command === 'start_recording').at(-1).args.silenceMs, 800);
 });
 

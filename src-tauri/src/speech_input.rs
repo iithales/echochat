@@ -138,6 +138,7 @@ struct LiveUtterance {
     finished: bool,
     decode_seconds: f64,
     endpoint_decode_seconds: f64,
+    drain_buf: Vec<f32>,
 }
 
 impl LiveUtterance {
@@ -149,6 +150,7 @@ impl LiveUtterance {
             finished: false,
             decode_seconds: 0.0,
             endpoint_decode_seconds: 0.0,
+            drain_buf: Vec::with_capacity(4096),
         }
     }
 
@@ -469,11 +471,20 @@ fn process_recording(recording_id: usize) -> Result<RecordingStatus, String> {
         let mut processor = processor.lock().unwrap_or_else(|e| e.into_inner());
         check_cancelled(&cancelled)?;
         if !processor.finished {
-            let captured = std::mem::take(&mut *audio.lock().unwrap_or_else(|e| e.into_inner()));
-            if let Some(error) = captured.error {
+            processor.drain_buf.clear();
+            let error = {
+                let mut guard = audio.lock().unwrap_or_else(|e| e.into_inner());
+                // Swap buffers so both retain capacity across ticks without reallocating on the audio thread.
+                std::mem::swap(&mut guard.samples, &mut processor.drain_buf);
+                guard.error.take()
+            };
+            if let Some(error) = error {
                 return Err(error);
             }
-            processor.push(&captured.samples, &cancelled)?;
+            let samples = std::mem::take(&mut processor.drain_buf);
+            let push_result = processor.push(&samples, &cancelled);
+            processor.drain_buf = samples;
+            push_result?;
         }
         (processor.finished, processor.detector.speaking())
     };

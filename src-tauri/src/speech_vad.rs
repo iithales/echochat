@@ -13,8 +13,8 @@ impl UtteranceDetector {
     }
 
     pub fn with_silence(input_rate: u32, silence_ms: u32) -> Result<Self, String> {
-        if !matches!(silence_ms, 800 | 1200) {
-            return Err("停顿时长仅支持 800 或 1200 毫秒".into());
+        if !matches!(silence_ms, 600 | 800 | 1200) {
+            return Err("停顿时长仅支持 600、800 或 1200 毫秒".into());
         }
         let path = std::env::var_os("ECHOCHAT_VAD_MODEL")
             .map(std::path::PathBuf::from)
@@ -90,6 +90,12 @@ impl UtteranceDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_unsupported_silence_durations() {
+        assert!(UtteranceDetector::with_silence(16000, 500).is_err());
+        assert!(UtteranceDetector::with_silence(16000, 1000).is_err());
+    }
 
     #[test]
     #[ignore = "requires installed Silero VAD and local speech fixture; no microphone"]
