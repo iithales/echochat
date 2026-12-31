@@ -155,6 +155,36 @@ async fn stream_reply(
     Ok(())
 }
 
+async fn warm_endpoint(endpoint: &str, request: serde_json::Value) -> Result<(), String> {
+    let response = client()?
+        .post(endpoint)
+        .json(&request)
+        .send()
+        .await
+        .map_err(|e| format!("无法预热本机 Ollama：{e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("Ollama 预热返回 HTTP {}", response.status()));
+    }
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| format!("Ollama 预热响应解析失败：{e}"))?;
+    if let Some(error) = body.get("error") {
+        return Err(format!("Ollama 预热失败：{error}"));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn warm_chat(request: serde_json::Value) -> Result<(), String> {
+    // Never contend with a live reply; warm-up is strictly best-effort.
+    if ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return Ok(());
+    }
+    let endpoint = resolve_endpoint(std::env::var("ECHOCHAT_OLLAMA_URL").ok().as_deref())?;
+    warm_endpoint(&endpoint, request).await
+}
+
 #[tauri::command]
 pub fn start_chat(
     request: serde_json::Value,
@@ -333,5 +363,31 @@ mod tests {
         );
         assert!(resolve_endpoint(Some("http://example.com/api/chat")).is_err());
         assert!(resolve_endpoint(Some("https://127.0.0.1:11434/api/chat")).is_err());
+    }
+
+    #[test]
+    fn warm_endpoint_loads_model_and_reports_errors() {
+        tauri::async_runtime::block_on(async {
+            let (url, thread) = server(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"done\":true,\"done_reason\":\"load\"}",
+            );
+            warm_endpoint(&url, serde_json::json!({"model":"qwen3:1.7b","stream":false,"messages":[]}))
+                .await
+                .unwrap();
+            thread.join().unwrap();
+
+            let (url, thread) = server(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":\"model missing\"}",
+            );
+            let err = warm_endpoint(&url, serde_json::json!({})).await.unwrap_err();
+            assert!(err.contains("model missing"));
+            thread.join().unwrap();
+
+            let (url, thread) =
+                server("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+            let err = warm_endpoint(&url, serde_json::json!({})).await.unwrap_err();
+            assert!(err.contains("503"));
+            thread.join().unwrap();
+        });
     }
 }

@@ -370,8 +370,9 @@ async function recognize(voiceQuestion?: string) {
 async function startVoice() {
 	if (locked || !snapshot) return;
 	errorMessage = ""; notice = ""; settingsOpen = false;
-	// Warm the local TTS worker in the background once the user explicitly
-	// starts a voice call, avoiding first-turn cold-start wait.
+	// Warm both Ollama and the local TTS worker in the background once the user
+	// explicitly starts a voice call, avoiding first-turn cold-start latency.
+	void invoke("warm_chat", { request: chatRequest(undefined, [], "voice", locale) }).catch(() => {});
 	void invoke("prepare_speech", { engine: "qwen" }).catch(() => {});
 	await voiceInput.start(silenceMs);
 }

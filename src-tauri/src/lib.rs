@@ -36,6 +36,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             chat_transport::start_chat,
             chat_transport::cancel_chat,
+            chat_transport::warm_chat,
             chat_snapshot,
             chat_new_session,
             chat_select_session,
