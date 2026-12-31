@@ -8,6 +8,7 @@ import { nativeChatBody, type ChatEvent } from "$lib/chat-transport";
 import { SpeechStream, type SpeechStage } from "$lib/speech-stream";
 import { VoiceInput, type VoiceState, type RecordingEvent } from "$lib/voice-input";
 import { createSpeechBudget, speechPlan, TRUNCATED_REPLY_NOTICE, type ReplyMode } from "$lib/reply-policy";
+import { renderMarkdown } from "$lib/markdown";
 
 const memory = new ChatMemory();
 let snapshot = $state<ChatSnapshot | null>(null);
@@ -520,7 +521,12 @@ function dateLabel(time: number) { return new Date(time).toLocaleString("zh-CN",
 								<span>EchoChat</span>
 								{#if statusText(turn.status)}<span class="badge">{statusText(turn.status)}</span>{/if}
 							</div>
-							<p>{turn.answer || "尚未收到回答"}</p>
+							{#if turn.answer}
+								<!-- eslint-disable-next-line svelte/no-at-html-tags -->
+								<div class="markdown">{@html renderMarkdown(turn.answer)}</div>
+							{:else}
+								<p>尚未收到回答</p>
+							{/if}
 						</div>
 					</article>
 				{/each}
@@ -534,7 +540,12 @@ function dateLabel(time: number) { return new Date(time).toLocaleString("zh-CN",
 								<span>EchoChat</span>
 								{#if unsaved}<span class="badge">待保存</span>{/if}
 							</div>
-							<p>{answer || "正在思考…"}</p>
+							{#if answer}
+								<!-- eslint-disable-next-line svelte/no-at-html-tags -->
+								<div class="markdown">{@html renderMarkdown(answer)}</div>
+							{:else}
+								<p>正在思考…</p>
+							{/if}
 						</div>
 					</article>
 				{:else if visibleTurns.length === 0}
@@ -972,6 +983,81 @@ nav {
 	overflow-wrap: anywhere;
 	font-size: 15px;
 	line-height: 1.65;
+}
+
+.markdown {
+	font-size: 15px;
+	line-height: 1.65;
+	overflow-wrap: anywhere;
+}
+
+.markdown :global(p) {
+	margin: 0 0 8px;
+}
+
+.markdown :global(p:last-child),
+.markdown :global(ul:last-child),
+.markdown :global(ol:last-child),
+.markdown :global(pre:last-child),
+.markdown :global(blockquote:last-child) {
+	margin-bottom: 0;
+}
+
+.markdown :global(h3),
+.markdown :global(h4) {
+	font-weight: 650;
+	margin: 10px 0 6px;
+	line-height: 1.35;
+}
+
+.markdown :global(h3) { font-size: 16px; }
+.markdown :global(h4) { font-size: 15px; }
+
+.markdown :global(ul),
+.markdown :global(ol) {
+	margin: 0 0 8px;
+	padding-left: 20px;
+}
+
+.markdown :global(li) {
+	margin: 3px 0;
+}
+
+.markdown :global(blockquote) {
+	margin: 8px 0;
+	padding: 6px 12px;
+	border-left: 3px solid var(--accent);
+	background: var(--bg-subtle);
+	border-radius: 0 8px 8px 0;
+	color: var(--text-muted);
+}
+
+.markdown :global(code) {
+	font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+	font-size: 13px;
+	padding: 1px 5px;
+	border-radius: 5px;
+	background: var(--bg-subtle);
+}
+
+.markdown :global(pre) {
+	margin: 8px 0;
+	padding: 10px 12px;
+	border-radius: 10px;
+	background: #1d2420;
+	color: #eef3ef;
+	overflow-x: auto;
+}
+
+.markdown :global(pre code) {
+	padding: 0;
+	background: transparent;
+	color: inherit;
+}
+
+.markdown :global(a) {
+	color: var(--accent);
+	text-decoration: underline;
 }
 
 .bubble.user {
