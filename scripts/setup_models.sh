@@ -41,4 +41,8 @@ else
 fi
 
 echo "EchoChat model setup complete."
-echo "Note: For sherpa-onnx Zipformer ASR models, place your model directory in .local-tts/ or configure it in the app."
+echo "Note: Place the sherpa-onnx streaming Zipformer ASR model in:"
+echo "  ~/models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
+echo "  (or set ECHOCHAT_ASR_MODEL to a custom directory)."
+echo "Build the native Qwen3-TTS worker with:"
+echo "  ${PYTHON} scripts/build_qwen_worker.py --device cpu  # or vulkan/cuda/metal/sycl"

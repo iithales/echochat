@@ -70,6 +70,10 @@ def chat(threads=None, model="qwen3:1.7b"):
     return {key: result.get(key) for key in ("total_duration", "load_duration", "eval_count", "eval_duration")}
 
 
+def compute_rtf(elapsed: float, duration: float) -> float | None:
+    return elapsed / duration if duration > 0 else None
+
+
 def measure(args, threads):
     env = dict(os.environ)
     if threads:
@@ -86,7 +90,12 @@ def measure(args, threads):
             start = time.monotonic()
             _, ready = receive(frames)
             assert ready.get("ready"), ready
-            report = {"threads": threads, "load_seconds": time.monotonic() - start, "segments": []}
+            report = {
+                "threads": threads,
+                "device": ready.get("device", "CPU"),
+                "load_seconds": time.monotonic() - start,
+                "segments": [],
+            }
             with args.worker.open("rb") as binary:
                 report["worker_sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
@@ -107,7 +116,7 @@ def measure(args, threads):
                             arrivals.append({"at": stamp - start, "seconds": frame["samples"] / 24000})
                         duration = sum(item["seconds"] for item in arrivals)
                         segment = {"text": text, "repeat": repeat, "synthesis_seconds": elapsed,
-                                   "audio_seconds": duration, "rtf": elapsed / duration, "frames": arrivals,
+                                   "audio_seconds": duration, "rtf": compute_rtf(elapsed, duration), "frames": arrivals,
                                    "pcm_sha256": frame["pcm_sha256"]}
                         report["segments"].append(segment)
                         print(json.dumps({key: value for key, value in segment.items() if key != "frames"},
