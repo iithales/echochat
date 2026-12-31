@@ -16,6 +16,47 @@ const MAX_SECONDS: usize = 60;
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 static RECORDING: Mutex<Option<Recording>> = Mutex::new(None);
 static RECOGNIZER: Mutex<Option<Arc<Mutex<OnlineRecognizer>>>> = Mutex::new(None);
+static BARGE_IN: Mutex<Option<BargeInMonitor>> = Mutex::new(None);
+static NEXT_MONITOR_ID: AtomicUsize = AtomicUsize::new(1);
+
+struct BargeInMonitor {
+    id: usize,
+    cancelled: Arc<AtomicBool>,
+    _stream: Option<cpal::Stream>,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BargeInLevel {
+    pub monitor_id: usize,
+    pub mic_rms: f32,
+    pub reference_rms: f32,
+}
+
+fn compute_mono_rms<T: cpal::SizedSample>(data: &[T], channels: usize) -> f32
+where
+    f32: cpal::FromSample<T>,
+{
+    let channels = channels.max(1);
+    let mut sum_sq = 0.0f32;
+    let mut count = 0usize;
+    for frame in data.chunks(channels) {
+        let mut mono = 0.0f32;
+        for &sample in frame {
+            mono += <f32 as cpal::FromSample<T>>::from_sample_(sample);
+        }
+        mono /= frame.len() as f32;
+        if mono.is_finite() {
+            sum_sq += mono * mono;
+            count += 1;
+        }
+    }
+    if count > 0 {
+        (sum_sq / count as f32).sqrt()
+    } else {
+        0.0
+    }
+}
 
 #[derive(Default)]
 struct Captured {
@@ -606,12 +647,123 @@ fn transcribe(samples: &[f32], rate: u32, cancelled: &AtomicBool) -> Result<Stri
     Ok(text)
 }
 
-/// Stop and release any active microphone capture on application exit.
+/// Stop and release any active microphone capture or barge-in monitor on exit.
 pub(crate) fn shutdown() {
     let removed = RECORDING.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(recording) = removed {
         recording.cancelled.store(true, Ordering::Relaxed);
     }
+    let monitor = BARGE_IN.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(monitor) = monitor {
+        monitor.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+fn build_rms_stream<T: cpal::SizedSample>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    mic_rms_bits: Arc<std::sync::atomic::AtomicU32>,
+) -> Result<cpal::Stream, String>
+where
+    f32: cpal::FromSample<T>,
+{
+    let channels = config.channels.max(1) as usize;
+    device
+        .build_input_stream(
+            config,
+            move |data: &[T], _: &_| {
+                let rms = compute_mono_rms(data, channels);
+                mic_rms_bits.store(rms.to_bits(), Ordering::Relaxed);
+            },
+            |_| {},
+            None,
+        )
+        .map_err(|e| format!("无法开启插话监听：{e}"))
+}
+
+#[tauri::command]
+pub async fn start_barge_in_monitor(
+    on_level: tauri::ipc::Channel<BargeInLevel>,
+) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut active = BARGE_IN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(previous) = active.take() {
+            previous.cancelled.store(true, Ordering::Relaxed);
+        }
+        let device = cpal::default_host()
+            .default_input_device()
+            .ok_or("没有可用的默认麦克风")?;
+        let supported = device
+            .default_input_config()
+            .map_err(|e| format!("无法读取麦克风配置：{e}"))?;
+        let sample_format = supported.sample_format();
+        let config: cpal::StreamConfig = supported.into();
+        let mic_rms_bits = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let stream = match sample_format {
+            SampleFormat::F32 => build_rms_stream::<f32>(&device, config, mic_rms_bits.clone())?,
+            SampleFormat::I16 => build_rms_stream::<i16>(&device, config, mic_rms_bits.clone())?,
+            SampleFormat::U16 => build_rms_stream::<u16>(&device, config, mic_rms_bits.clone())?,
+            _ => return Err("不支持的麦克风采样格式".into()),
+        };
+        stream
+            .play()
+            .map_err(|e| format!("无法启动插话监听：{e}"))?;
+        let monitor_id = NEXT_MONITOR_ID.fetch_add(1, Ordering::Relaxed);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        *active = Some(BargeInMonitor {
+            id: monitor_id,
+            cancelled: cancelled.clone(),
+            _stream: Some(stream),
+        });
+        drop(active);
+
+        std::thread::spawn(move || {
+            while !cancelled.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(40));
+                if cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mic_rms = f32::from_bits(mic_rms_bits.swap(0, Ordering::Relaxed));
+                let reference_rms = crate::speech_buffer::current_playback_rms();
+                if on_level
+                    .send(BargeInLevel {
+                        monitor_id,
+                        mic_rms,
+                        reference_rms,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let mut active = BARGE_IN.lock().unwrap_or_else(|e| e.into_inner());
+            if active.as_ref().is_some_and(|m| m.id == monitor_id) {
+                *active = None;
+            }
+        });
+        Ok(monitor_id)
+    })
+    .await
+    .map_err(|e| format!("启动插话监听失败：{e}"))?
+}
+
+#[tauri::command]
+pub async fn stop_barge_in_monitor(monitor_id: usize) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let removed = {
+            let mut active = BARGE_IN.lock().unwrap_or_else(|e| e.into_inner());
+            if active.as_ref().is_some_and(|m| m.id == monitor_id) {
+                active.take()
+            } else {
+                None
+            }
+        };
+        if let Some(monitor) = removed {
+            monitor.cancelled.store(true, Ordering::Relaxed);
+        }
+    })
+    .await
+    .map_err(|e| format!("停止插话监听失败：{e}"))
 }
 
 struct RecordingGuard(usize);
@@ -1045,5 +1197,21 @@ mod tests {
         assert!(status.is_ok(), "{}", status.err().unwrap_or_default());
         assert!(RECORDING.lock().unwrap().is_none());
         eprintln!("麦克风打开、采集、人声检测和释放正常；未保存或识别录音");
+    }
+
+    #[test]
+    fn barge_in_rms_and_level_serialization_work() {
+        assert_eq!(compute_mono_rms::<f32>(&[], 1), 0.0);
+        assert!((compute_mono_rms(&[0.5f32, 0.5, -0.5, -0.5], 2) - 0.5).abs() < 1e-5);
+        let level = serde_json::to_value(BargeInLevel {
+            monitor_id: 3,
+            mic_rms: 0.25,
+            reference_rms: 0.125,
+        })
+        .unwrap();
+        assert_eq!(
+            level,
+            serde_json::json!({"monitorId": 3, "micRms": 0.25, "referenceRms": 0.125})
+        );
     }
 }

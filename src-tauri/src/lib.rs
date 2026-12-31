@@ -16,7 +16,10 @@ use recognition::{
 use chat_store::{chat_snapshot, chat_new_session, chat_select_session, chat_set_retention,
     chat_older_turns, chat_begin_turn, chat_finish_turn, ChatState, ChatStore};
 use tauri::Manager;
-use speech_input::{start_recording, recording_status, cancel_recording, transcribe_wav};
+use speech_input::{
+    cancel_recording, recording_status, start_barge_in_monitor, start_recording,
+    stop_barge_in_monitor, transcribe_wav,
+};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -48,6 +51,8 @@ pub fn run() {
             recording_status,
             cancel_recording,
             transcribe_wav,
+            start_barge_in_monitor,
+            stop_barge_in_monitor,
             default_speech_engine,
             prepare_speech,
             start_speech,

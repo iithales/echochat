@@ -10,6 +10,7 @@ import { VoiceInput, type VoiceState, type RecordingEvent } from "$lib/voice-inp
 import { createSpeechBudget, speechPlan, TRUNCATED_REPLY_NOTICE, TRUNCATED_REPLY_NOTICE_EN, type ReplyMode } from "$lib/reply-policy";
 import { renderMarkdown } from "$lib/markdown";
 import { formatTimestamp, MESSAGES, resolveLocale, type Locale } from "$lib/i18n";
+import { BargeInMonitor, DEFAULT_BARGE_IN_CONFIG, type BargeInLevel } from "$lib/barge-in";
 
 const memory = new ChatMemory();
 let snapshot = $state<ChatSnapshot | null>(null);
@@ -43,6 +44,7 @@ let settingsOpen = $state(false);
 let sidebarOpen = $state(true);
 let silenceMs = $state(800);
 let replyMode = $state<ReplyMode>("voice");
+let bargeInEnabled = $state(false);
 let settingsInitialized = false;
 let lastRefreshAt = 0;
 let disposed = false;
@@ -51,6 +53,11 @@ let messagesElement = $state<HTMLDivElement | undefined>(undefined);
 let followMessages = $state(true);
 let scrollFrame: number | undefined;
 let voiceState = $state<VoiceState>({ phase: "idle", speaking: false });
+const bargeInMonitor = new BargeInMonitor(
+	invoke,
+	() => new Channel<BargeInLevel>(),
+	() => { void stop(); },
+);
 const voiceInput = new VoiceInput(invoke, state => { voiceState = state; }, async text => {
 	await recognize(text);
 	if (errorMessage || unsaved) throw new Error(errorMessage || t.unsavedReplyError);
@@ -196,6 +203,7 @@ onMount(() => {
         silenceMs = saved === 600 || saved === 800 || saved === 1200 ? saved : 800;
     } catch {}
     try { replyMode = localStorage.getItem("echochat.replyMode") === "text" ? "text" : "voice"; } catch {}
+    try { bargeInEnabled = localStorage.getItem("echochat.bargeIn") === "1"; } catch {}
 	void refresh().catch(error => { if (!disposed) errorMessage = `${t.loadHistoryFailed}${String(error)}`; })
 		.finally(() => { if (!disposed) databaseBusy = false; });
 	// Load models only on demand. Loading both at mount can exhaust RAM
@@ -224,6 +232,7 @@ onMount(() => {
 		clearInterval(cleanup);
 		if (scrollFrame !== undefined) cancelAnimationFrame(scrollFrame);
 		replyController?.abort();
+		void bargeInMonitor.stop();
 		void activeSpeech?.stop().catch(() => {});
 		voiceInput.dispose();
 	};
@@ -263,7 +272,13 @@ async function recognize(voiceQuestion?: string) {
         // finish() surfaces it after the complete text has been saved.
         speech = new SpeechStream(invoke, () => {}, "qwen", {
             channel: new Channel<SpeechStage>(),
-            onStage: stage => { if (!stopRequested) speechStage = stage; },
+            onStage: stage => {
+                if (stopRequested) return;
+                speechStage = stage;
+                if (stage === "playing" && inCall && bargeInEnabled) {
+                    void bargeInMonitor.start({ ...DEFAULT_BARGE_IN_CONFIG, enabled: true });
+                }
+            },
         }, locale);
         activeSpeech = speech;
     }
@@ -351,6 +366,7 @@ async function recognize(voiceQuestion?: string) {
 				if (!disposed) errorMessage = [errorMessage, `${t.saveFailedPrefix}${String(error)}`].filter(Boolean).join(" ");
 			});
 		}
+		await bargeInMonitor.stop();
 		await speech?.stop().catch(error => {
 			if (!disposed && !errorMessage) errorMessage = `${t.speechFinishFailed}${String(error)}`;
 		});
@@ -385,14 +401,20 @@ function saveReplyPreference() {
     try { localStorage.setItem("echochat.replyMode", replyMode); } catch {}
 }
 
+function saveBargeInPreference() {
+    try { localStorage.setItem("echochat.bargeIn", bargeInEnabled ? "1" : "0"); } catch {}
+    if (!bargeInEnabled) void bargeInMonitor.stop();
+}
+
 async function endCall() {
-	await Promise.all([voiceInput.cancel(), stop()]);
+	await Promise.all([bargeInMonitor.stop(), voiceInput.cancel(), stop()]);
 }
 
 async function stop() {
 	if (phase === "idle" || phase === "stopping") return;
 	stopRequested = true; phase = "stopping";
 	replyController?.abort();
+	void bargeInMonitor.stop();
 	try { await activeSpeech?.stop(); }
 	catch (error) { errorMessage = `${t.stopFailed}${String(error)}`; }
 }
@@ -502,6 +524,14 @@ function dateLabel(time: number) { return formatTimestamp(time, locale); }
 						</select>
 					</label>
 				</div>
+
+				<label class="toggle-field">
+					<input type="checkbox" bind:checked={bargeInEnabled} onchange={saveBargeInPreference} disabled={locked} />
+					<span>
+						<strong>{t.bargeInLabel}</strong>
+						<small>{t.bargeInHint}</small>
+					</span>
+				</label>
 
 				<form class="retention-form" onsubmit={event => { event.preventDefault(); void saveRetention(); }}>
 					<div class="retention-header">
@@ -884,6 +914,36 @@ nav {
 	background: var(--bg-canvas);
 	color: var(--text-primary);
 	font-size: 13px;
+}
+
+.toggle-field {
+	display: flex;
+	align-items: flex-start;
+	gap: 10px;
+	padding-top: 10px;
+	border-top: 1px solid var(--border);
+	cursor: pointer;
+}
+
+.toggle-field input {
+	margin-top: 2px;
+	accent-color: var(--accent);
+}
+
+.toggle-field span {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+
+.toggle-field strong {
+	font-size: 13px;
+	font-weight: 600;
+}
+
+.toggle-field small {
+	font-size: 12px;
+	color: var(--text-muted);
 }
 
 .retention-form {
