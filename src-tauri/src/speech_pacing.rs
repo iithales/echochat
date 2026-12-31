@@ -313,7 +313,7 @@ mod tests {
     #[test]
     fn measured_short_reply_starts_earlier_without_extra_gaps_or_changed_long_replies() {
         let reports: serde_json::Value = serde_json::from_str(include_str!(
-            "../../artifacts/speech-performance/optimization-2026-11-24/current.json"
+            "../tests/fixtures/speech-pacing/current.json"
         ))
         .unwrap();
         let before = replay_reports(&reports, true);
@@ -334,10 +334,8 @@ mod tests {
         }
         // Separate measurements at different thread counts must not gain gaps.
         for fixture in [
-            include_str!("../../artifacts/speech-performance/optimization-2026-11-23/threads.json"),
-            include_str!(
-                "../../artifacts/speech-performance/optimization-2026-11-24/short-buffer/validation-trace.json"
-            ),
+            include_str!("../tests/fixtures/speech-pacing/threads.json"),
+            include_str!("../tests/fixtures/speech-pacing/validation-trace.json"),
         ] {
             let reports: serde_json::Value = serde_json::from_str(fixture).unwrap();
             for (before, after) in replay_reports(&reports, true)
