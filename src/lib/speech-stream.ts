@@ -20,12 +20,14 @@ export class SpeechStream {
     private ended = false;
     private stopping: Promise<void> | undefined;
     private eventsClosed = false;
+    private channel: SpeechEvents["channel"] | undefined;
     error: unknown;
 
     constructor(invoke: Invoke, onError: (error: unknown) => void, engine?: "kokoro" | "qwen", events?: SpeechEvents) {
         this.invoke = invoke;
         this.onError = onError;
         if (events) {
+            this.channel = events.channel;
             // Each session owns its channel, including events arriving before startup resolves.
             events.channel.onmessage = stage => {
                 if (!this.stopped && !this.eventsClosed) events.onStage(stage);
@@ -67,31 +69,45 @@ export class SpeechStream {
         }).catch(error => this.fail(error));
     }
 
+    private detachChannel() {
+        this.eventsClosed = true;
+        if (this.channel) {
+            this.channel.onmessage = () => {};
+            this.channel = undefined;
+        }
+    }
+
     async finish(timing?: ChatTiming) {
         try {
+            if (this.stopped) return;
             this.ended = true;
             this.flush();
             await this.sending;
+            if (this.stopped) return;
             if (this.error !== undefined) throw this.error;
             const sessionId = await this.started;
             if (this.stopped) return;
             await this.invoke<void>("finish_speech", timing ? { sessionId, timing } : { sessionId });
         } finally {
-            this.eventsClosed = true;
+            this.detachChannel();
         }
     }
 
     stop(): Promise<void> {
         if (this.stopping) return this.stopping;
         this.stopped = true;
+        this.detachChannel();
         clearTimeout(this.timer);
         this.timer = undefined;
         this.pending = "";
         this.stopping = (async () => {
             // 即使用户在 start_speech 返回前点击停止，也要回收这个会话。
             const sessionId = await this.started.catch(() => undefined);
-            if (sessionId !== undefined) await this.invoke<void>("stop_speech", { sessionId });
-            await this.sending;
+            try {
+                if (sessionId !== undefined) await this.invoke<void>("stop_speech", { sessionId });
+            } finally {
+                await this.sending;
+            }
         })();
         return this.stopping;
     }

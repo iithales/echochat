@@ -32,9 +32,9 @@ test("selected voice engine is bound to the session at startup", async () => {
     assert.deepEqual(calls[0], { command: "start_speech", args: { engine: "kokoro" } });
 });
 function deferred() {
-    let resolve;
-    const promise = new Promise(r => { resolve = r; });
-    return { promise, resolve };
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
 }
 
 test("speech stages arrive before startup resolves; stopped sessions cannot update the next reply", async () => {
@@ -176,4 +176,22 @@ test("stop interrupts a finish that is waiting for playback", async () => {
     await speech.stop();
     await finishing;
     assert.equal(calls.at(-1), "stop_speech");
+});
+
+test("finish after stop ignores rejected startup and detaches channel listener", async () => {
+    const ready = deferred();
+    const stages = [];
+    const channel = { onmessage() {} };
+    const speech = new SpeechStream(async command => {
+        if (command === "start_speech_with_events") return ready.promise;
+    }, () => assert.fail("stopped session must not surface startup failure"), "qwen", {
+        channel,
+        onStage: stage => stages.push(stage),
+    });
+    const stopping = speech.stop();
+    ready.reject(new Error("startup boom"));
+    await stopping;
+    await speech.finish();
+    channel.onmessage("playing");
+    assert.deepEqual(stages, []);
 });

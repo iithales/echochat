@@ -222,3 +222,34 @@ test('a successful stale heartbeat cannot finish a newer capture', async t => {
     assert.equal(h.states.at(-1).phase, 'recording');
     assert.deepEqual(h.errors, []);
 });
+
+test('cancelling while opening issues cancel_recording exactly once', async t => {
+    const opening = deferred();
+    const h = harness(t, { invoke: async cmd => cmd === 'start_recording' ? opening.promise : undefined });
+    const starting = h.voice.start();
+    const cancelling = h.voice.cancel();
+    opening.resolve(42);
+    await Promise.all([starting, cancelling]);
+    const cancels = h.calls.filter(c => c.command === 'cancel_recording' && c.args.recordingId === 42);
+    assert.equal(cancels.length, 1);
+});
+
+test('multiple early native events arriving before start resolves are replayed in order', async t => {
+    const opening = deferred();
+    let capturedChannel;
+    const h = harness(t, {
+        events: true,
+        invoke: async (cmd, args) => {
+            if (cmd === 'start_recording') { capturedChannel = args.onEvent; return opening.promise; }
+            if (cmd === 'transcribe_wav') return '早到的语音';
+        },
+    });
+    const starting = h.voice.start();
+    capturedChannel.onmessage({ event: 'status', recordingId: 7, finished: false, speaking: true });
+    capturedChannel.onmessage({ event: 'status', recordingId: 7, finished: true, speaking: false });
+    opening.resolve(7);
+    await starting;
+    await flush();
+    assert.ok(h.states.some(s => s.phase === 'recording' && s.speaking === true));
+    assert.deepEqual(h.texts, ['早到的语音']);
+});

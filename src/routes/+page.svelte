@@ -35,6 +35,8 @@ let silenceMs = $state(800);
 let replyMode = $state<ReplyMode>("voice");
 let settingsInitialized = false;
 let lastRefreshAt = 0;
+let disposed = false;
+let backgroundSyncing = false;
 let messagesElement: HTMLDivElement;
 let followMessages = $state(true);
 let voiceState = $state<VoiceState>({ phase: "idle", speaking: false });
@@ -123,35 +125,40 @@ async function saveRetention() {
 }
 
 onMount(() => {
-    let disposed = false;
+    disposed = false;
     try {
         const saved = Number(localStorage.getItem("echochat.silenceMs"));
         silenceMs = saved === 600 || saved === 800 || saved === 1200 ? saved : 800;
     } catch {}
     try { replyMode = localStorage.getItem("echochat.replyMode") === "text" ? "text" : "voice"; } catch {}
-	void refresh().catch(error => { errorMessage = `加载聊天记录失败：${String(error)}`; })
-		.finally(() => { databaseBusy = false; });
+	void refresh().catch(error => { if (!disposed) errorMessage = `加载聊天记录失败：${String(error)}`; })
+		.finally(() => { if (!disposed) databaseBusy = false; });
 	// Load models only on demand. Loading both at mount can exhaust RAM
 	// before the user has even started a conversation.
-	// The backend cleans even while synthesis is running. Prune the visible
-	// cache locally too; do not race a snapshot against a pending DB write.
+	// Run periodic retention sync in the background without flipping databaseBusy,
+	// so typing and IME composition in <textarea> are never interrupted or blurred.
 	const cleanup = setInterval(() => {
+		if (disposed) return;
 		memory.prune();
 		if (snapshot) {
 			const cutoff = Date.now() - snapshot.retentionSeconds * 1000;
-			snapshot = { ...snapshot, turns: snapshot.turns.filter(turn => turn.createdAt > cutoff),
-				sessions: snapshot.sessions.filter(session => session.updatedAt > cutoff) };
+			const nextTurns = snapshot.turns.filter(turn => turn.createdAt > cutoff);
+			snapshot = { ...snapshot, turns: nextTurns,
+				sessions: snapshot.sessions.filter(session => session.id === snapshot!.sessionId || session.updatedAt > cutoff) };
 			older = older.filter(turn => turn.createdAt > cutoff);
 		}
-		if (!locked && !disposed) {
-			databaseBusy = true;
-			void refresh().catch(error => { errorMessage = `刷新聊天记录失败：${String(error)}`; })
-				.finally(() => { databaseBusy = false; });
+		if (!locked && !backgroundSyncing) {
+			backgroundSyncing = true;
+			void refresh().catch(error => { if (!disposed) errorMessage = `刷新聊天记录失败：${String(error)}`; })
+				.finally(() => { backgroundSyncing = false; });
 		}
 	}, 15000);
 	return () => {
-		disposed = true; clearInterval(cleanup);
-		replyController?.abort(); void activeSpeech?.stop();
+		disposed = true;
+		stopRequested = true;
+		clearInterval(cleanup);
+		replyController?.abort();
+		void activeSpeech?.stop().catch(() => {});
 		voiceInput.dispose();
 	};
 });
@@ -268,25 +275,31 @@ async function recognize(voiceQuestion?: string) {
 			}
 		}
 	} catch (error) {
-		if (!stopRequested) {
-			const reason = speech?.error ?? error;
+		if (!stopRequested && !disposed) {
+			const reason = error ?? speech?.error;
 			errorMessage = `请求失败：${reason instanceof Error ? reason.message : String(reason)}`;
 		}
 	} finally {
 		controller.abort();
 		if (turn && !finalRecordPrepared) {
 			unsaved = { turnId: turn.id, answer, status: stopRequested ? "interrupted" : "failed" };
-			await saveAnswer().catch(error => { errorMessage += ` 保存失败，请重试保存：${String(error)}`; });
+			await saveAnswer().catch(error => {
+				if (!disposed) errorMessage = [errorMessage, `保存失败，请重试保存：${String(error)}`].filter(Boolean).join(" ");
+			});
 		}
 		await speech?.stop().catch(error => {
-			if (!errorMessage) errorMessage = `语音结束失败：${String(error)}`;
+			if (!disposed && !errorMessage) errorMessage = `语音结束失败：${String(error)}`;
 		});
 		activeSpeech = undefined; replyController = undefined;
-		try {
-			await refresh();
-			if (!unsaved) { liveTurnId = null; liveQuestion = ""; answer = ""; }
-		} catch (error) { errorMessage += ` 刷新记录失败：${String(error)}`; }
-		phase = "idle";
+		if (!disposed) {
+			try {
+				await refresh();
+				if (!unsaved) { liveTurnId = null; liveQuestion = ""; answer = ""; }
+			} catch (error) {
+				errorMessage = [errorMessage, `刷新记录失败：${String(error)}`].filter(Boolean).join(" ");
+			}
+			phase = "idle";
+		}
 	}
 }
 

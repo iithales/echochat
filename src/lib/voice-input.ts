@@ -18,6 +18,7 @@ export class VoiceInput {
     private disposed = false;
     private silenceMs = 800;
     private channel: EventChannel | undefined;
+    private cancelledIds = new Set<number>();
     private createChannel: (() => EventChannel) | undefined;
     private invoke: Invoke;
     private onState: (state: VoiceState) => void;
@@ -56,17 +57,27 @@ export class VoiceInput {
         await this.listen(++this.generation);
     }
 
+    private async cancelRecordingId(id: number) {
+        if (this.cancelledIds.has(id)) return;
+        this.cancelledIds.add(id);
+        if (this.cancelledIds.size > 32) {
+            const oldest = this.cancelledIds.values().next().value;
+            if (oldest !== undefined) this.cancelledIds.delete(oldest);
+        }
+        await this.invoke("cancel_recording", { recordingId: id });
+    }
+
     private async listen(generation: number) {
         if (!this.current(generation)) return;
         this.update("starting");
         const channel = this.createChannel?.();
         this.channel = channel;
         // Native events can arrive before the command returns its capture ID.
-        let pending: RecordingEvent | undefined;
+        const pending: RecordingEvent[] = [];
         let openedId: number | undefined;
         if (channel) channel.onmessage = event => {
             if (!this.current(generation)) return;
-            if (openedId === undefined) pending = event;
+            if (openedId === undefined) pending.push(event);
             else if (event.recordingId === openedId && this.id === openedId && this.state.phase === "recording") {
                 if (event.event === "error") void this.fail(generation, event.message);
                 else void this.acceptStatus(generation, openedId, event);
@@ -79,14 +90,17 @@ export class VoiceInput {
         try {
             const id = await opening;
             if (!this.current(generation)) {
-                await this.invoke("cancel_recording", { recordingId: id });
+                await this.cancelRecordingId(id);
                 return;
             }
             this.id = id;
             openedId = id;
             this.update("recording");
             this.schedule(generation, () => this.poll(generation, id), this.pollDelay);
-            if (pending) channel?.onmessage(pending);
+            for (const event of pending) {
+                if (!this.current(generation) || this.id !== id || this.state.phase !== "recording") break;
+                channel?.onmessage(event);
+            }
         } catch (error) {
             await this.fail(generation, error);
         } finally {
@@ -149,7 +163,7 @@ export class VoiceInput {
         try {
             // If hang-up races opening, wait for that capture and release it too.
             const pendingId = id ?? await opening?.catch(() => undefined);
-            if (pendingId !== undefined) await this.invoke("cancel_recording", { recordingId: pendingId });
+            if (pendingId !== undefined) await this.cancelRecordingId(pendingId);
         } catch (error) {
             if (this.current(generation)) this.onError(`结束通话失败：${String(error)}`);
         } finally {
