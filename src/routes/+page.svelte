@@ -31,14 +31,16 @@ let days = $state(3);
 let hours = $state(0);
 let minutes = $state(0);
 let settingsOpen = $state(false);
+let sidebarOpen = $state(true);
 let silenceMs = $state(800);
 let replyMode = $state<ReplyMode>("voice");
 let settingsInitialized = false;
 let lastRefreshAt = 0;
 let disposed = false;
 let backgroundSyncing = false;
-let messagesElement: HTMLDivElement;
+let messagesElement = $state<HTMLDivElement | undefined>(undefined);
 let followMessages = $state(true);
+let scrollFrame: number | undefined;
 let voiceState = $state<VoiceState>({ phase: "idle", speaking: false });
 const voiceInput = new VoiceInput(invoke, state => { voiceState = state; }, async text => {
 	await recognize(text);
@@ -47,12 +49,55 @@ const voiceInput = new VoiceInput(invoke, state => { voiceState = state; }, asyn
 const inCall = $derived(voiceState.phase !== "idle");
 const locked = $derived(databaseBusy || phase !== "idle" || unsaved !== null || voiceState.phase !== "idle");
 const visibleTurns = $derived([...older, ...(snapshot?.turns ?? [])].filter(turn => turn.id !== liveTurnId));
+const activeTitle = $derived(snapshot?.sessions.find(s => s.id === snapshot?.sessionId)?.title ?? (snapshot ? "新对话" : "加载中…"));
+const statusLabel = $derived(
+	voiceState.phase === "cancelling" ? "正在结束通话…" :
+	voiceState.phase === "starting" ? "正在接通麦克风…" :
+	voiceState.phase === "recording" ? (voiceState.speaking ? "正在聆听…" : "通话中 · 请直接说话") :
+	voiceState.phase === "transcribing" ? "正在识别…" :
+	phase === "thinking" ? "正在思考…" :
+	phase === "speaking" ? speechStatus :
+	phase === "stopping" ? "正在停止…" :
+	inCall ? "通话中 · 准备继续聆听" :
+	databaseBusy ? "正在同步…" :
+	"Enter 发送 · Shift+Enter 换行"
+);
+const isLiveActive = $derived(inCall || phase !== "idle");
 
 $effect(() => {
-	// Scroll only while the reader is already following the newest answer.
+	// Batch scroll updates to animation frames while following the latest message.
 	void visibleTurns.length; void answer; void liveQuestion;
-	if (followMessages) void tick().then(() => { if (messagesElement) messagesElement.scrollTop = messagesElement.scrollHeight; });
+	if (!followMessages) return;
+	if (scrollFrame !== undefined) cancelAnimationFrame(scrollFrame);
+	scrollFrame = requestAnimationFrame(() => {
+		scrollFrame = undefined;
+		void tick().then(() => { if (messagesElement) messagesElement.scrollTop = messagesElement.scrollHeight; });
+	});
 });
+
+function syncRetentionInputs(seconds: number) {
+	days = Math.floor(seconds / 86400);
+	hours = Math.floor(seconds % 86400 / 3600);
+	minutes = Math.floor(seconds % 3600 / 60);
+}
+
+function toggleSettings() {
+	if (!settingsOpen && snapshot) syncRetentionInputs(snapshot.retentionSeconds);
+	settingsOpen = !settingsOpen;
+}
+
+function setReplyMode(mode: ReplyMode) {
+	if (locked || replyMode === mode) return;
+	replyMode = mode;
+	saveReplyPreference();
+}
+
+function handleComposerKeydown(event: KeyboardEvent) {
+	if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+		event.preventDefault();
+		if (!locked && snapshot && content.trim()) void recognize();
+	}
+}
 
 function applySnapshot(next: ChatSnapshot, resetOlder = false) {
 	const changed = snapshot?.sessionId !== next.sessionId;
@@ -63,9 +108,7 @@ function applySnapshot(next: ChatSnapshot, resetOlder = false) {
 	snapshot = { ...next, turns: [...memory.turns] };
 	if (changed || resetOlder || older.length === 0) hasOlder = next.hasOlder;
 	if (!settingsInitialized) {
-		days = Math.floor(next.retentionSeconds / 86400);
-		hours = Math.floor(next.retentionSeconds % 86400 / 3600);
-		minutes = Math.floor(next.retentionSeconds % 3600 / 60);
+		syncRetentionInputs(next.retentionSeconds);
 		settingsInitialized = true;
 	}
 }
@@ -157,6 +200,7 @@ onMount(() => {
 		disposed = true;
 		stopRequested = true;
 		clearInterval(cleanup);
+		if (scrollFrame !== undefined) cancelAnimationFrame(scrollFrame);
 		replyController?.abort();
 		void activeSpeech?.stop().catch(() => {});
 		voiceInput.dispose();
@@ -337,141 +381,902 @@ async function askai(request: ReturnType<typeof chatRequest>, signal: AbortSigna
 }
 
 function statusText(status: TurnStatus) {
-	return { pending: "未完成", complete: "", interrupted: "已中断", failed: "生成失败", truncated: "达到长度上限，未完整" }[status];
+	return { pending: "未完成", complete: "", interrupted: "已中断", failed: "生成失败", truncated: "已达长度上限" }[status];
 }
-function dateLabel(time: number) { return new Date(time).toLocaleString("zh-CN", { hour12: false }); }
+function dateLabel(time: number) { return new Date(time).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }); }
 </script>
 
-<main class="chat-app">
-	<aside class="sidebar">
-		<header><h1>EchoChat</h1><span>本地语音对话</span></header>
-		<button class="primary" onclick={newSession} disabled={locked || !snapshot}>＋ 新对话</button>
-		<nav aria-label="历史会话">
-			{#each snapshot?.sessions ?? [] as session (session.id)}
-				<button class:active={session.id === snapshot?.sessionId} disabled={locked} onclick={() => selectSession(session.id)}>
-					<span class="session-title">{session.title}</span><small>{dateLabel(session.updatedAt)}</small>
-				</button>
-			{/each}
-		</nav>
-		<button onclick={() => settingsOpen = !settingsOpen} disabled={locked}>记录保留设置</button>
-	</aside>
+<svelte:window onkeydown={event => { if (event.key === "Escape" && settingsOpen) settingsOpen = false; }} />
+
+<main class="chat-app" class:sidebar-collapsed={!sidebarOpen}>
+	{#if sidebarOpen}
+		<aside class="sidebar">
+			<div class="brand">
+				<span class="brand-dot" aria-hidden="true"></span>
+				<h1>EchoChat</h1>
+			</div>
+			<button class="new-chat" onclick={newSession} disabled={locked || !snapshot}>＋ 新对话</button>
+			<nav aria-label="历史会话">
+				{#each snapshot?.sessions ?? [] as session (session.id)}
+					<button
+						class="session-item"
+						class:active={session.id === snapshot?.sessionId}
+						aria-current={session.id === snapshot?.sessionId ? "page" : undefined}
+						disabled={locked}
+						onclick={() => selectSession(session.id)}
+					>
+						<span class="session-title">{session.title}</span>
+						<small>{dateLabel(session.updatedAt)}</small>
+					</button>
+				{/each}
+			</nav>
+			<button
+				class="sidebar-footer-btn"
+				aria-expanded={settingsOpen}
+				aria-controls="settings-panel"
+				onclick={toggleSettings}
+				disabled={locked}
+			>设置与记录保留</button>
+		</aside>
+	{/if}
+
 	<section class="conversation" aria-label="当前对话">
-		<div class="conversation-heading"><h2>{snapshot?.sessions.find(s => s.id === snapshot?.sessionId)?.title ?? (snapshot ? "新对话" : "加载聊天记录…")}</h2><span>历史会自动用于后续提问</span></div>
+		<header class="topbar">
+			<div class="topbar-left">
+				<button
+					class="icon-btn"
+					type="button"
+					aria-label={sidebarOpen ? "收起侧边栏" : "展开侧边栏"}
+					onclick={() => sidebarOpen = !sidebarOpen}
+				>
+					<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+						<rect x="3" y="4" width="18" height="16" rx="2" /><line x1="9" y1="4" x2="9" y2="20" />
+					</svg>
+				</button>
+				<h2 class="topbar-title">{activeTitle}</h2>
+			</div>
+			<div class="topbar-right">
+				<div class="mode-switch" role="group" aria-label="回复模式">
+					<button type="button" class:selected={replyMode === "voice"} disabled={locked} onclick={() => setReplyMode("voice")}>语音</button>
+					<button type="button" class:selected={replyMode === "text"} disabled={locked} onclick={() => setReplyMode("text")}>文字</button>
+				</div>
+				<button
+					class="icon-btn"
+					class:active={settingsOpen}
+					type="button"
+					aria-label="记录保留设置"
+					aria-expanded={settingsOpen}
+					aria-controls="settings-panel"
+					disabled={locked}
+					onclick={toggleSettings}
+				>
+					<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+						<circle cx="12" cy="12" r="3" />
+						<path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+					</svg>
+				</button>
+			</div>
+		</header>
+
 		{#if settingsOpen}
-			<form class="settings" onsubmit={event => { event.preventDefault(); void saveRetention(); }}>
-				<strong>滚动保留最近</strong>
-				<div class="duration">
-					<label><input type="number" min="0" max="3650" step="1" bind:value={days} required disabled={locked} />天</label>
-					<label><input type="number" min="0" step="1" bind:value={hours} required disabled={locked} />小时</label>
-					<label><input type="number" min="0" step="1" bind:value={minutes} required disabled={locked} />分钟</label>
+			<div id="settings-panel" class="settings-panel">
+				<div class="settings-grid">
+					<label class="field">
+						<span>文字提问回复方式</span>
+						<select aria-label="文字提问回复方式" bind:value={replyMode} onchange={saveReplyPreference} disabled={locked}>
+							<option value="voice">简短语音</option>
+							<option value="text">详细文字 · 不朗读</option>
+						</select>
+					</label>
+					<label class="field">
+						<span>说完后停顿等待</span>
+						<select aria-label="说完后等待" bind:value={silenceMs} onchange={saveVoicePreference} disabled={locked}>
+							<option value={600}>0.6 秒 · 极速响应</option>
+							<option value={800}>0.8 秒 · 快速响应（推荐）</option>
+							<option value={1200}>1.2 秒 · 允许更长停顿</option>
+						</select>
+					</label>
 				</div>
-				<div class="presets">
-					<button type="button" disabled={locked} onclick={() => { days = 3; hours = 0; minutes = 0; }}>3 天</button>
-					<button type="button" disabled={locked} onclick={() => { days = 0; hours = 3; minutes = 0; }}>3 小时</button>
-					<button type="button" disabled={locked} onclick={() => { days = 0; hours = 0; minutes = 3; }}>3 分钟</button>
-				</div>
-				<p>按每轮提问时间清理所有会话。保存后立即删除超时记录，之后每 30 秒清理一次；删除后无法恢复。</p>
-				<button type="submit" disabled={locked}>保存并清理过期记录</button>
-			</form>
+
+				<form class="retention-form" onsubmit={event => { event.preventDefault(); void saveRetention(); }}>
+					<div class="retention-header">
+						<strong>记录滚动保留</strong>
+						<div class="presets">
+							<button type="button" disabled={locked} onclick={() => { days = 3; hours = 0; minutes = 0; }}>3 天</button>
+							<button type="button" disabled={locked} onclick={() => { days = 0; hours = 3; minutes = 0; }}>3 小时</button>
+							<button type="button" disabled={locked} onclick={() => { days = 0; hours = 0; minutes = 3; }}>3 分钟</button>
+						</div>
+					</div>
+					<div class="duration">
+						<label><input type="number" min="0" max="3650" step="1" bind:value={days} required disabled={locked} /><span>天</span></label>
+						<label><input type="number" min="0" max="23" step="1" bind:value={hours} required disabled={locked} /><span>小时</span></label>
+						<label><input type="number" min="0" max="59" step="1" bind:value={minutes} required disabled={locked} /><span>分钟</span></label>
+						<button class="btn-save" type="submit" disabled={locked}>保存并清理</button>
+					</div>
+					<p class="settings-hint">按提问时间清理所有会话，过期后自动删除且无法恢复。</p>
+				</form>
+			</div>
 		{/if}
-		<div class="messages" aria-label="聊天记录" bind:this={messagesElement} onscroll={() => { followMessages = messagesElement.scrollHeight - messagesElement.scrollTop - messagesElement.clientHeight < 80; }}>
-			{#if hasOlder}<button class="load-older" onclick={loadOlder} disabled={locked}>加载更早记录</button>{/if}
-			{#each visibleTurns as turn (turn.id)}
-				<article>
-					<div class="question"><small>你 · {dateLabel(turn.createdAt)}</small><p>{turn.question}</p></div>
-					<div class="answer"><small>EchoChat {statusText(turn.status) ? `· ${statusText(turn.status)}` : ""}</small><p>{turn.answer || "尚未收到回答"}</p></div>
-				</article>
-			{/each}
-			{#if liveQuestion}
-				<article>
-					<div class="question"><small>你</small><p>{liveQuestion}</p></div>
-					<div class="answer"><small>EchoChat{unsaved ? " · 待保存" : ""}</small><p>{answer || "正在生成回答…"}</p></div>
-				</article>
-			{:else if visibleTurns.length === 0}
-				<div class="empty"><h2>开始一段新对话</h2><p>聊天记录保存在本机，重启后可以继续。</p></div>
-			{/if}
+
+		<div
+			class="messages"
+			role="log"
+			aria-label="聊天记录"
+			bind:this={messagesElement}
+			onscroll={() => { if (messagesElement) followMessages = messagesElement.scrollHeight - messagesElement.scrollTop - messagesElement.clientHeight < 80; }}
+		>
+			<div class="messages-inner">
+				{#if hasOlder}
+					<button class="load-older" onclick={loadOlder} disabled={locked}>加载更早记录</button>
+				{/if}
+				{#each visibleTurns as turn (turn.id)}
+					<article class="turn">
+						<div class="bubble user">
+							<p>{turn.question}</p>
+							<small>{dateLabel(turn.createdAt)}</small>
+						</div>
+						<div class="bubble assistant">
+							<div class="meta">
+								<span>EchoChat</span>
+								{#if statusText(turn.status)}<span class="badge">{statusText(turn.status)}</span>{/if}
+							</div>
+							<p>{turn.answer || "尚未收到回答"}</p>
+						</div>
+					</article>
+				{/each}
+				{#if liveQuestion}
+					<article class="turn">
+						<div class="bubble user">
+							<p>{liveQuestion}</p>
+						</div>
+						<div class="bubble assistant live">
+							<div class="meta">
+								<span>EchoChat</span>
+								{#if unsaved}<span class="badge">待保存</span>{/if}
+							</div>
+							<p>{answer || "正在思考…"}</p>
+						</div>
+					</article>
+				{:else if visibleTurns.length === 0}
+					<div class="empty">
+						<div class="empty-icon" aria-hidden="true">
+							<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+								<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+								<path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+								<line x1="12" y1="19" x2="12" y2="22" />
+							</svg>
+						</div>
+						<h3>随时开始本地语音对话</h3>
+						<p>完全离线运行，说完停顿自动回复并流式朗读。</p>
+						{#if !inCall}
+							<button class="btn-call empty-cta" type="button" onclick={startVoice} disabled={locked || !snapshot}>开始语音通话</button>
+						{/if}
+					</div>
+				{/if}
+			</div>
 		</div>
-        <footer>
-            <label class="voice-preference">文字提问回复方式
-                <select aria-label="文字提问回复方式" bind:value={replyMode} onchange={saveReplyPreference} disabled={locked}>
-                    <option value="voice">简短语音</option>
-                    <option value="text">详细文字 · 不朗读</option>
-                </select>
-                <span>通话中始终使用简短语音</span>
-            </label>
-            <label class="voice-preference">说完后等待
-                <select aria-label="说完后等待" bind:value={silenceMs} onchange={saveVoicePreference} disabled={locked}>
-                    <option value={600}>0.6 秒 · 极速响应</option>
-                    <option value={800}>0.8 秒 · 快速响应（推荐）</option>
-                    <option value={1200}>1.2 秒 · 允许更长停顿</option>
-                </select>
-            </label>
-			{#if errorMessage}<p class="error" role="alert">{errorMessage}</p>{/if}
-			{#if notice}<p class="notice" role="status">{notice}</p>{/if}
-			{#if unsaved}<button onclick={retrySave} disabled={databaseBusy || phase !== "idle"}>重试保存回答</button>{/if}
-			{#if !snapshot && !databaseBusy}<button onclick={() => databaseAction(refresh)}>重试加载记录</button>{/if}
-			<form onsubmit={event => { event.preventDefault(); void recognize(); }}>
-				<textarea bind:value={content} aria-label="输入你的问题" placeholder="输入你的问题，继续当前对话…" rows="3" disabled={locked}></textarea>
-				<div class="controls">
-					<p role="status">{voiceState.phase === "cancelling" ? "正在结束通话…" : voiceState.phase === "starting" ? "正在接通麦克风…" : voiceState.phase === "recording" ? (voiceState.speaking ? "正在听你说 · 说完停顿后自动发送" : "通话中 · 请直接说话") : voiceState.phase === "transcribing" ? "正在识别你说的话…" : phase === "thinking" ? "正在生成回答…" : phase === "speaking" ? speechStatus : phase === "stopping" ? "正在停止…" : inCall ? "通话中 · 即将继续聆听" : databaseBusy ? "正在同步聊天记录…" : "开启通话后可直接说话，停顿后自动发送"}</p>
-					{#if inCall}
-						<button class="hang-up" type="button" onclick={endCall} disabled={voiceState.phase === "cancelling"}>结束通话</button>
-					{:else}
-						<button type="button" onclick={startVoice} disabled={locked || !snapshot}>开始通话</button>
-					{/if}
-					{#if phase !== "idle"}<button type="button" onclick={stop} disabled={phase === "stopping"}>停止回答和朗读</button>{/if}
-					<button class="primary" type="submit" disabled={locked || !snapshot || !content.trim()}>发送</button>
-				</div>
-			</form>
+
+		<footer class="composer-wrap">
+			<div class="composer-inner">
+				{#if errorMessage}
+					<div class="banner error" role="alert">
+						<span>{errorMessage}</span>
+						<button type="button" class="banner-close" aria-label="关闭提示" onclick={() => errorMessage = ""}>×</button>
+					</div>
+				{/if}
+				{#if notice}
+					<div class="banner notice" role="status">
+						<span>{notice}</span>
+						<button type="button" class="banner-close" aria-label="关闭通知" onclick={() => notice = ""}>×</button>
+					</div>
+				{/if}
+				{#if unsaved || (!snapshot && !databaseBusy)}
+					<div class="recovery-actions">
+						{#if unsaved}<button type="button" onclick={retrySave} disabled={databaseBusy || phase !== "idle"}>重试保存回答</button>{/if}
+						{#if !snapshot && !databaseBusy}<button type="button" onclick={() => databaseAction(refresh)}>重试加载记录</button>{/if}
+					</div>
+				{/if}
+
+				<form class="composer" class:in-call={inCall} onsubmit={event => { event.preventDefault(); void recognize(); }}>
+					<textarea
+						bind:value={content}
+						aria-label="输入你的问题"
+						placeholder={inCall ? "通话中，直接说话即可…" : "输入问题，或点击右侧开始语音通话…"}
+						rows="2"
+						disabled={locked}
+						onkeydown={handleComposerKeydown}
+					></textarea>
+					<div class="composer-bar">
+						<p class="status" role="status">
+							{#if isLiveActive}
+								<span class="pulse" class:speaking={voiceState.speaking || phase === "speaking"} aria-hidden="true"></span>
+							{/if}
+							<span>{statusLabel}</span>
+						</p>
+						<div class="actions">
+							{#if phase !== "idle"}
+								<button class="btn-ghost" type="button" onclick={stop} disabled={phase === "stopping"}>停止</button>
+							{/if}
+							{#if inCall}
+								<button class="btn-danger" type="button" onclick={endCall} disabled={voiceState.phase === "cancelling"}>结束通话</button>
+							{:else}
+								<button class="btn-call" type="button" onclick={startVoice} disabled={locked || !snapshot}>开始通话</button>
+							{/if}
+							<button class="btn-send" type="submit" disabled={locked || !snapshot || !content.trim()}>发送</button>
+						</div>
+					</div>
+				</form>
+			</div>
 		</footer>
 	</section>
 </main>
 
 <style>
-.chat-app { display: flex; height: 100vh; color: #253029; background: #fafbf9; }
-.sidebar { display: flex; flex-direction: column; gap: 14px; width: 220px; flex-shrink: 0; padding: 20px 14px; background: #eef1ed; border-right: 1px solid #dce2da; }
-header h1 { font-size: 23px; font-weight: 650; }
-header span, .conversation-heading span, small { color: #69766b; font-size: 12px; }
-nav { flex: 1; min-height: 0; overflow-y: auto; }
-nav button { width: 100%; text-align: left; margin-bottom: 6px; border-color: transparent; background: transparent; }
-nav button.active { background: #fff; border-color: #cfdbd0; }
-nav small, .session-title { display: block; }
-.session-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-button { cursor: pointer; border: 1px solid #ccd6cc; background: #fff; border-radius: 8px; padding: 9px 12px; color: inherit; }
-button:disabled { cursor: default; opacity: .5; }
-button.hang-up { color: #a5352c; border-color: #dca9a5; }
-button.primary { background: #315d43; border-color: #315d43; color: white; }
-.conversation { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.conversation-heading { padding: 16px 24px; border-bottom: 1px solid #e2e7df; }
-.conversation-heading h2 { font-size: 17px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.messages { flex: 1; min-height: 0; overflow-y: auto; padding: 20px 24px; }
-article { margin: 0 auto 24px; max-width: 850px; }
-.question, .answer { padding: 12px 16px; border-radius: 10px; }
-.question { background: #eaf0e7; margin: 0 0 8px 24px; }
-.answer { background: #fff; border: 1px solid #e6eae3; margin-right: 24px; }
-p { white-space: pre-wrap; overflow-wrap: anywhere; }
-.question p, .answer p, textarea { user-select: text; -webkit-user-select: text; }
-.empty { text-align: center; color: #69766b; padding-top: 40px; }
-.empty h2 { font-size: 21px; margin-bottom: 8px; }
-footer { border-top: 1px solid #e2e7df; padding: 14px 24px; }
-textarea { width: 100%; resize: vertical; max-height: 180px; min-height: 60px; border: 1px solid #ccd6cc; border-radius: 10px; padding: 12px; background: #fff; line-height: 1.5; }
-.controls { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
-.voice-preference { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 12px; color: #69766b; }
-.voice-preference select { padding: 5px; border: 1px solid #ccd6cc; border-radius: 6px; background: #fff; color: #253029; }
-.controls p { flex: 1; color: #69766b; font-size: 12px; }
-.error { color: #a5352c; font-size: 13px; margin-bottom: 8px; }
-.notice { color: #406545; font-size: 13px; margin-bottom: 8px; }
-.settings { margin: 12px 24px; padding: 14px; border: 1px solid #ccd6cc; border-radius: 10px; background: #f1f5ee; max-height: 50vh; overflow-y: auto; }
-.settings p { font-size: 12px; color: #69766b; margin: 10px 0; }
-.duration, .presets { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-.duration label { display: flex; align-items: center; gap: 4px; }
-.duration input { width: 66px; padding: 6px; border: 1px solid #ccd6cc; border-radius: 6px; }
-.load-older { display: block; margin: 0 auto 16px; }
-@media (max-width: 640px) {
-	.sidebar { width: 150px; padding: 16px 8px; }
-	.conversation-heading, .messages, footer { padding: 12px; }
-	.question { margin-left: 0; } .answer { margin-right: 0; }
-	.settings { margin: 8px; }
-	.controls { flex-wrap: wrap; } .controls p { flex-basis: 100%; }
+.chat-app {
+	display: flex;
+	height: 100vh;
+	background: var(--bg-canvas);
+	color: var(--text-primary);
+}
+
+.sidebar {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+	width: 232px;
+	flex-shrink: 0;
+	padding: 16px 12px;
+	background: var(--bg-sidebar);
+	border-right: 1px solid var(--border);
+}
+
+.brand {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 2px 6px;
+}
+
+.brand-dot {
+	width: 9px;
+	height: 9px;
+	border-radius: 50%;
+	background: var(--accent);
+}
+
+.brand h1 {
+	font-size: 16px;
+	font-weight: 650;
+	letter-spacing: -0.01em;
+}
+
+.new-chat {
+	width: 100%;
+	padding: 9px 12px;
+	border: 1px solid var(--border-strong);
+	border-radius: 10px;
+	background: var(--bg-surface);
+	font-weight: 500;
+	cursor: pointer;
+	box-shadow: var(--shadow-sm);
+	transition: background 0.15s, border-color 0.15s;
+}
+
+.new-chat:hover:not(:disabled) {
+	border-color: var(--accent);
+	color: var(--accent);
+}
+
+nav {
+	flex: 1;
+	min-height: 0;
+	overflow-y: auto;
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.session-item {
+	width: 100%;
+	text-align: left;
+	padding: 8px 10px;
+	border: 1px solid transparent;
+	border-radius: 9px;
+	background: transparent;
+	cursor: pointer;
+	transition: background 0.15s;
+}
+
+.session-item:hover:not(:disabled) {
+	background: rgba(255, 255, 255, 0.55);
+}
+
+.session-item.active {
+	background: var(--bg-surface);
+	border-color: var(--border);
+	box-shadow: var(--shadow-sm);
+}
+
+.session-title {
+	display: block;
+	font-size: 13px;
+	font-weight: 500;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.session-item small {
+	display: block;
+	margin-top: 2px;
+	font-size: 11px;
+	color: var(--text-muted);
+}
+
+.sidebar-footer-btn {
+	width: 100%;
+	padding: 8px 10px;
+	border: 1px solid transparent;
+	border-radius: 9px;
+	background: transparent;
+	color: var(--text-muted);
+	font-size: 13px;
+	text-align: left;
+	cursor: pointer;
+	transition: background 0.15s, color 0.15s;
+}
+
+.sidebar-footer-btn:hover:not(:disabled) {
+	background: rgba(255, 255, 255, 0.65);
+	color: var(--text-primary);
+}
+
+.conversation {
+	flex: 1;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+}
+
+.topbar {
+	height: 52px;
+	flex-shrink: 0;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 0 18px;
+	border-bottom: 1px solid var(--border);
+	background: rgba(247, 248, 247, 0.9);
+	backdrop-filter: blur(8px);
+}
+
+.topbar-left,
+.topbar-right {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	min-width: 0;
+}
+
+.topbar-title {
+	font-size: 14px;
+	font-weight: 600;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.icon-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 32px;
+	height: 32px;
+	border: 1px solid transparent;
+	border-radius: 8px;
+	background: transparent;
+	color: var(--text-muted);
+	cursor: pointer;
+	transition: background 0.15s, color 0.15s;
+}
+
+.icon-btn:hover:not(:disabled),
+.icon-btn.active {
+	background: var(--bg-surface);
+	border-color: var(--border);
+	color: var(--text-primary);
+}
+
+.mode-switch {
+	display: inline-flex;
+	padding: 2px;
+	border: 1px solid var(--border);
+	border-radius: 9px;
+	background: var(--bg-subtle);
+}
+
+.mode-switch button {
+	border: none;
+	border-radius: 7px;
+	padding: 4px 10px;
+	font-size: 12px;
+	font-weight: 500;
+	background: transparent;
+	color: var(--text-muted);
+	cursor: pointer;
+	transition: background 0.15s, color 0.15s;
+}
+
+.mode-switch button.selected {
+	background: var(--bg-surface);
+	color: var(--text-primary);
+	box-shadow: var(--shadow-sm);
+}
+
+.settings-panel {
+	margin: 12px auto 0;
+	width: calc(100% - 36px);
+	max-width: 720px;
+	padding: 16px;
+	border: 1px solid var(--border);
+	border-radius: 14px;
+	background: var(--bg-surface);
+	box-shadow: var(--shadow-md);
+	display: flex;
+	flex-direction: column;
+	gap: 14px;
+}
+
+.settings-grid {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 12px;
+}
+
+.field {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	font-size: 12px;
+	color: var(--text-muted);
+}
+
+.field select {
+	padding: 7px 10px;
+	border: 1px solid var(--border-strong);
+	border-radius: 8px;
+	background: var(--bg-canvas);
+	color: var(--text-primary);
+	font-size: 13px;
+}
+
+.retention-form {
+	border-top: 1px solid var(--border);
+	padding-top: 12px;
+}
+
+.retention-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	margin-bottom: 10px;
+}
+
+.retention-header strong {
+	font-size: 13px;
+	font-weight: 600;
+}
+
+.presets {
+	display: flex;
+	gap: 6px;
+}
+
+.presets button {
+	padding: 4px 9px;
+	border: 1px solid var(--border);
+	border-radius: 999px;
+	background: var(--bg-subtle);
+	font-size: 12px;
+	color: var(--text-muted);
+	cursor: pointer;
+}
+
+.presets button:hover:not(:disabled) {
+	border-color: var(--accent);
+	color: var(--accent);
+}
+
+.duration {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 10px;
+}
+
+.duration label {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	font-size: 13px;
+	color: var(--text-muted);
+}
+
+.duration input {
+	width: 64px;
+	padding: 6px 8px;
+	border: 1px solid var(--border-strong);
+	border-radius: 8px;
+	background: var(--bg-canvas);
+	color: var(--text-primary);
+}
+
+.btn-save {
+	margin-left: auto;
+	padding: 6px 14px;
+	border: none;
+	border-radius: 8px;
+	background: var(--accent);
+	color: #fff;
+	font-size: 13px;
+	font-weight: 500;
+	cursor: pointer;
+}
+
+.btn-save:hover:not(:disabled) {
+	background: var(--accent-hover);
+}
+
+.settings-hint {
+	margin-top: 8px;
+	font-size: 12px;
+	color: var(--text-muted);
+}
+
+.messages {
+	flex: 1;
+	min-height: 0;
+	overflow-y: auto;
+	padding: 24px 20px 16px;
+}
+
+.messages-inner {
+	max-width: 720px;
+	margin: 0 auto;
+	display: flex;
+	flex-direction: column;
+	gap: 20px;
+}
+
+.load-older {
+	align-self: center;
+	padding: 6px 14px;
+	border: 1px solid var(--border);
+	border-radius: 999px;
+	background: var(--bg-surface);
+	color: var(--text-muted);
+	font-size: 12px;
+	cursor: pointer;
+}
+
+.turn {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+
+.bubble p {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	font-size: 15px;
+	line-height: 1.65;
+}
+
+.bubble.user {
+	align-self: flex-end;
+	max-width: 82%;
+	padding: 10px 15px;
+	border-radius: 16px 16px 4px 16px;
+	background: var(--bg-user);
+}
+
+.bubble.user small {
+	display: block;
+	margin-top: 4px;
+	text-align: right;
+	font-size: 11px;
+	color: var(--text-muted);
+}
+
+.bubble.assistant {
+	align-self: flex-start;
+	width: 100%;
+	padding: 12px 16px;
+	border-radius: 14px;
+	background: var(--bg-surface);
+	border: 1px solid var(--border);
+	box-shadow: var(--shadow-sm);
+}
+
+.bubble.assistant.live {
+	border-color: var(--border-strong);
+}
+
+.meta {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin-bottom: 4px;
+	font-size: 12px;
+	font-weight: 600;
+	color: var(--text-muted);
+}
+
+.badge {
+	padding: 1px 7px;
+	border-radius: 999px;
+	background: var(--bg-subtle);
+	font-size: 11px;
+	font-weight: 500;
+}
+
+.empty {
+	margin: auto;
+	padding: 64px 16px 32px;
+	text-align: center;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 10px;
+}
+
+.empty-icon {
+	width: 54px;
+	height: 54px;
+	border-radius: 16px;
+	background: var(--accent-soft);
+	color: var(--accent);
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	margin-bottom: 4px;
+}
+
+.empty h3 {
+	font-size: 19px;
+	font-weight: 650;
+	letter-spacing: -0.01em;
+}
+
+.empty p {
+	font-size: 13px;
+	color: var(--text-muted);
+}
+
+.empty-cta {
+	margin-top: 8px;
+	padding: 10px 20px;
+}
+
+.composer-wrap {
+	flex-shrink: 0;
+	padding: 8px 20px 18px;
+}
+
+.composer-inner {
+	max-width: 720px;
+	margin: 0 auto;
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+.banner {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	padding: 8px 12px;
+	border-radius: 10px;
+	font-size: 13px;
+}
+
+.banner.error {
+	background: var(--danger-bg);
+	border: 1px solid var(--danger-border);
+	color: var(--danger);
+}
+
+.banner.notice {
+	background: var(--accent-soft);
+	border: 1px solid #cce3d8;
+	color: var(--accent-hover);
+}
+
+.banner-close {
+	border: none;
+	background: transparent;
+	color: inherit;
+	font-size: 16px;
+	line-height: 1;
+	padding: 0 4px;
+	cursor: pointer;
+	opacity: 0.75;
+}
+
+.banner-close:hover {
+	opacity: 1;
+}
+
+.recovery-actions {
+	display: flex;
+	gap: 8px;
+}
+
+.recovery-actions button {
+	padding: 6px 12px;
+	border: 1px solid var(--border-strong);
+	border-radius: 8px;
+	background: var(--bg-surface);
+	font-size: 12px;
+	cursor: pointer;
+}
+
+.composer {
+	border: 1px solid var(--border-strong);
+	border-radius: 16px;
+	background: var(--bg-surface);
+	box-shadow: var(--shadow-md);
+	padding: 10px 12px 10px 14px;
+	transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.composer:focus-within {
+	border-color: var(--accent);
+	box-shadow: 0 0 0 3px rgba(31, 111, 80, 0.1), var(--shadow-md);
+}
+
+.composer.in-call {
+	border-color: var(--accent);
+}
+
+textarea {
+	width: 100%;
+	border: none;
+	outline: none;
+	resize: none;
+	min-height: 44px;
+	max-height: 160px;
+	background: transparent;
+	font-size: 14px;
+	line-height: 1.55;
+}
+
+textarea::placeholder {
+	color: var(--text-muted);
+}
+
+.composer-bar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	margin-top: 6px;
+	padding-top: 6px;
+	border-top: 1px solid var(--bg-subtle);
+}
+
+.status {
+	display: inline-flex;
+	align-items: center;
+	gap: 7px;
+	min-width: 0;
+	font-size: 12px;
+	color: var(--text-muted);
+}
+
+.pulse {
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	background: var(--accent);
+	flex-shrink: 0;
+	animation: pulse 1.4s ease-in-out infinite;
+}
+
+.pulse.speaking {
+	background: #d97706;
+}
+
+@keyframes pulse {
+	0%, 100% { transform: scale(1); opacity: 1; }
+	50% { transform: scale(1.35); opacity: 0.45; }
+}
+
+.actions {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex-shrink: 0;
+}
+
+.btn-call,
+.btn-danger,
+.btn-send,
+.btn-ghost {
+	padding: 7px 14px;
+	border-radius: 999px;
+	font-size: 13px;
+	font-weight: 500;
+	cursor: pointer;
+	transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+}
+
+.btn-call {
+	border: 1px solid #bfdacc;
+	background: var(--accent-soft);
+	color: var(--accent-hover);
+}
+
+.btn-call:hover:not(:disabled) {
+	background: #d7ebdf;
+}
+
+.btn-danger {
+	border: 1px solid var(--danger-border);
+	background: var(--danger-bg);
+	color: var(--danger);
+}
+
+.btn-danger:hover:not(:disabled) {
+	background: #fae2e0;
+}
+
+.btn-ghost {
+	border: 1px solid var(--border-strong);
+	background: var(--bg-surface);
+	color: var(--text-primary);
+}
+
+.btn-ghost:hover:not(:disabled) {
+	background: var(--bg-subtle);
+}
+
+.btn-send {
+	border: none;
+	background: var(--accent);
+	color: #fff;
+}
+
+.btn-send:hover:not(:disabled) {
+	background: var(--accent-hover);
+}
+
+button:disabled {
+	cursor: default;
+	opacity: 0.48;
+}
+
+@media (max-width: 680px) {
+	.sidebar {
+		width: 176px;
+		padding: 12px 8px;
+	}
+	.settings-grid {
+		grid-template-columns: 1fr;
+	}
+	.messages,
+	.composer-wrap {
+		padding-left: 12px;
+		padding-right: 12px;
+	}
+	.bubble.user {
+		max-width: 92%;
+	}
+	.composer-bar {
+		flex-wrap: wrap;
+	}
 }
 </style>
