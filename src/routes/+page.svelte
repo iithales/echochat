@@ -7,8 +7,9 @@ import { readOllamaReply } from "$lib/ollama-stream";
 import { nativeChatBody, type ChatEvent } from "$lib/chat-transport";
 import { SpeechStream, type SpeechStage } from "$lib/speech-stream";
 import { VoiceInput, type VoiceState, type RecordingEvent } from "$lib/voice-input";
-import { createSpeechBudget, speechPlan, TRUNCATED_REPLY_NOTICE, type ReplyMode } from "$lib/reply-policy";
+import { createSpeechBudget, speechPlan, TRUNCATED_REPLY_NOTICE, TRUNCATED_REPLY_NOTICE_EN, type ReplyMode } from "$lib/reply-policy";
 import { renderMarkdown } from "$lib/markdown";
+import { formatTimestamp, MESSAGES, resolveLocale, type Locale } from "$lib/i18n";
 
 const memory = new ChatMemory();
 let snapshot = $state<ChatSnapshot | null>(null);
@@ -22,7 +23,14 @@ let liveTurnId = $state<number | null>(null);
 let unsaved = $state<{ turnId: number; answer: string; status: TurnStatus } | null>(null);
 let phase = $state<"idle" | "thinking" | "speaking" | "stopping">("idle");
 let speechStage = $state<SpeechStage | "preparing">("preparing");
-const speechStatus = $derived(speechStage === "loading" ? "正在加载语音模型…" : speechStage === "synthesizing" ? "正在生成语音…" : speechStage === "playing" ? "正在朗读…" : "正在准备语音…");
+let locale = $state<Locale>("zh");
+const t = $derived(MESSAGES[locale]);
+const speechStatus = $derived(
+	speechStage === "loading" ? t.speechLoading :
+	speechStage === "synthesizing" ? t.speechSynthesizing :
+	speechStage === "playing" ? t.speechPlaying :
+	t.speechPreparing
+);
 let errorMessage = $state("");
 let notice = $state("");
 let replyController: AbortController | undefined;
@@ -45,25 +53,31 @@ let scrollFrame: number | undefined;
 let voiceState = $state<VoiceState>({ phase: "idle", speaking: false });
 const voiceInput = new VoiceInput(invoke, state => { voiceState = state; }, async text => {
 	await recognize(text);
-	if (errorMessage || unsaved) throw new Error(errorMessage || "回答尚未保存");
+	if (errorMessage || unsaved) throw new Error(errorMessage || t.unsavedReplyError);
 }, message => { errorMessage = message; }, () => new Channel<RecordingEvent>());
 const inCall = $derived(voiceState.phase !== "idle");
 const locked = $derived(databaseBusy || phase !== "idle" || unsaved !== null || voiceState.phase !== "idle");
 const visibleTurns = $derived([...older, ...(snapshot?.turns ?? [])].filter(turn => turn.id !== liveTurnId));
-const activeTitle = $derived(snapshot?.sessions.find(s => s.id === snapshot?.sessionId)?.title ?? (snapshot ? "新对话" : "加载中…"));
+const activeTitle = $derived(snapshot?.sessions.find(s => s.id === snapshot?.sessionId)?.title ?? (snapshot ? t.newChatTitle : t.loading));
 const statusLabel = $derived(
-	voiceState.phase === "cancelling" ? "正在结束通话…" :
-	voiceState.phase === "starting" ? "正在接通麦克风…" :
-	voiceState.phase === "recording" ? (voiceState.speaking ? "正在聆听…" : "通话中 · 请直接说话") :
-	voiceState.phase === "transcribing" ? "正在识别…" :
-	phase === "thinking" ? "正在思考…" :
+	voiceState.phase === "cancelling" ? t.statusCancelling :
+	voiceState.phase === "starting" ? t.statusStarting :
+	voiceState.phase === "recording" ? (voiceState.speaking ? t.statusListening : t.statusCallReady) :
+	voiceState.phase === "transcribing" ? t.statusTranscribing :
+	phase === "thinking" ? t.statusThinking :
 	phase === "speaking" ? speechStatus :
-	phase === "stopping" ? "正在停止…" :
-	inCall ? "通话中 · 准备继续聆听" :
-	databaseBusy ? "正在同步…" :
-	"Enter 发送 · Shift+Enter 换行"
+	phase === "stopping" ? t.statusStopping :
+	inCall ? t.statusCallResume :
+	databaseBusy ? t.statusSyncing :
+	t.statusHint
 );
 const isLiveActive = $derived(inCall || phase !== "idle");
+
+$effect(() => {
+	if (typeof document !== "undefined") {
+		document.documentElement.lang = locale === "en" ? "en" : "zh-CN";
+	}
+});
 
 $effect(() => {
 	// Batch scroll updates to animation frames while following the latest message.
@@ -85,6 +99,12 @@ function syncRetentionInputs(seconds: number) {
 function toggleSettings() {
 	if (!settingsOpen && snapshot) syncRetentionInputs(snapshot.retentionSeconds);
 	settingsOpen = !settingsOpen;
+}
+
+function setLocale(next: Locale) {
+	if (locale === next) return;
+	locale = next;
+	try { localStorage.setItem("echochat.locale", locale); } catch {}
 }
 
 function setReplyMode(mode: ReplyMode) {
@@ -163,19 +183,20 @@ async function saveRetention() {
 	await databaseAction(async () => {
 		const seconds = retentionSeconds(days, hours, minutes);
 		applySnapshot(await invoke<ChatSnapshot>("chat_set_retention", { seconds }), true);
-		notice = "保留时长已保存，过期记录已清理。";
+		notice = t.retentionSaved;
 		settingsOpen = false;
 	});
 }
 
 onMount(() => {
     disposed = false;
+    try { locale = resolveLocale(localStorage.getItem("echochat.locale")); } catch {}
     try {
         const saved = Number(localStorage.getItem("echochat.silenceMs"));
         silenceMs = saved === 600 || saved === 800 || saved === 1200 ? saved : 800;
     } catch {}
     try { replyMode = localStorage.getItem("echochat.replyMode") === "text" ? "text" : "voice"; } catch {}
-	void refresh().catch(error => { if (!disposed) errorMessage = `加载聊天记录失败：${String(error)}`; })
+	void refresh().catch(error => { if (!disposed) errorMessage = `${t.loadHistoryFailed}${String(error)}`; })
 		.finally(() => { if (!disposed) databaseBusy = false; });
 	// Load models only on demand. Loading both at mount can exhaust RAM
 	// before the user has even started a conversation.
@@ -193,7 +214,7 @@ onMount(() => {
 		}
 		if (!locked && !backgroundSyncing) {
 			backgroundSyncing = true;
-			void refresh().catch(error => { if (!disposed) errorMessage = `刷新聊天记录失败：${String(error)}`; })
+			void refresh().catch(error => { if (!disposed) errorMessage = `${t.refreshFailed}${String(error)}`; })
 				.finally(() => { backgroundSyncing = false; });
 		}
 	}, 15000);
@@ -212,14 +233,14 @@ async function saveAnswer() {
 	if (!unsaved) return;
 	const saved = await invoke<boolean>("chat_finish_turn", unsaved);
 	unsaved = null;
-	if (!saved) notice = "这轮问答已超过保留时长，未重新写入历史。";
+	if (!saved) notice = t.expiredNoWrite;
 }
 
 async function retrySave() {
 	if (!unsaved || phase !== "idle" || databaseBusy) return;
 	databaseBusy = true; errorMessage = "";
 	try { await saveAnswer(); await refresh(); liveTurnId = null; answer = ""; liveQuestion = ""; }
-	catch (error) { errorMessage = `保存失败：${String(error)}`; }
+	catch (error) { errorMessage = `${t.saveFailedPrefix}${String(error)}`; }
 	finally { databaseBusy = false; }
 }
 
@@ -262,10 +283,10 @@ async function recognize(voiceQuestion?: string) {
 		const history = memory.completed();
         // Calls always answer aloud; the selector controls typed questions.
         const mode: ReplyMode = voiceQuestion !== undefined ? "voice" : replyMode;
-        const request = chatRequest(question, history, mode);
+        const request = chatRequest(question, history, mode, locale);
 		const includedTurns = (request.messages.length - 2) / 2;
 		if (includedTurns < history.length) {
-			notice = `本次仅参考最近 ${includedTurns} 轮完整问答，更早内容超出上下文容量；需要时请补充相关信息。`;
+			notice = t.contextTrimmed(includedTurns);
 		}
 		turn = await invoke<ChatTurn>("chat_begin_turn", { sessionId: memory.sessionId, question });
 		liveTurnId = turn.id;
@@ -288,28 +309,26 @@ async function recognize(voiceQuestion?: string) {
 		});
 		const timing = { ...result.timing, firstTextMs, textCompleteMs: performance.now() - chatStartedAt };
 		if (stopRequested) return;
-		if (!answer.trim()) throw new Error(result.truncated
-			? "已达到生成长度上限，尚未生成有效回答；请缩小问题范围后重试"
-			: "没有收到文字回答");
+		if (!answer.trim()) throw new Error(result.truncated ? t.emptyTruncatedError : t.emptyReplyError);
 		// Commit the complete text before waiting on playback: stopping playback
 		// or a TTS error must not lose a successfully generated answer.
 		unsaved = { turnId: turn.id, answer, status: result.truncated ? "truncated" : "complete" };
 		finalRecordPrepared = true;
-		await saveAnswer().catch(error => { errorMessage = `回答未保存，请重试保存：${String(error)}`; });
-		if (result.truncated) notice = "回答达到生成长度上限，已标记为未完整，不用于后续上下文。";
+		await saveAnswer().catch(error => { errorMessage = `${t.saveUnsavedPrefix}${String(error)}`; });
+		if (result.truncated) notice = t.truncatedNotice;
 		if (stopRequested) return;
 		if (mode === "voice") {
 			if (speechBudget.overflowed) {
-				notice = [notice, "回答超出单次朗读长度，完整文字已保留，余下内容请查看屏幕。"].filter(Boolean).join(" ");
+				notice = [notice, t.speechOverflowNotice].filter(Boolean).join(" ");
 			}
 			if (speech) {
 				phase = "speaking";
 				if (result.truncated && speechBudget.used === 0) {
-					speech.push(TRUNCATED_REPLY_NOTICE);
+					speech.push(locale === "en" ? TRUNCATED_REPLY_NOTICE_EN : TRUNCATED_REPLY_NOTICE);
 				}
 				await speech.finish(timing);
 			} else {
-				const plan = speechPlan(answer, mode, result.truncated);
+				const plan = speechPlan(answer, mode, result.truncated, locale);
 				if (plan.notice) notice = [notice, plan.notice].filter(Boolean).join(" ");
 				if (plan.text) {
 					phase = "speaking";
@@ -322,18 +341,18 @@ async function recognize(voiceQuestion?: string) {
 	} catch (error) {
 		if (!stopRequested && !disposed) {
 			const reason = error ?? speech?.error;
-			errorMessage = `请求失败：${reason instanceof Error ? reason.message : String(reason)}`;
+			errorMessage = `${t.requestFailed}${reason instanceof Error ? reason.message : String(reason)}`;
 		}
 	} finally {
 		controller.abort();
 		if (turn && !finalRecordPrepared) {
 			unsaved = { turnId: turn.id, answer, status: stopRequested ? "interrupted" : "failed" };
 			await saveAnswer().catch(error => {
-				if (!disposed) errorMessage = [errorMessage, `保存失败，请重试保存：${String(error)}`].filter(Boolean).join(" ");
+				if (!disposed) errorMessage = [errorMessage, `${t.saveFailedPrefix}${String(error)}`].filter(Boolean).join(" ");
 			});
 		}
 		await speech?.stop().catch(error => {
-			if (!disposed && !errorMessage) errorMessage = `语音结束失败：${String(error)}`;
+			if (!disposed && !errorMessage) errorMessage = `${t.speechFinishFailed}${String(error)}`;
 		});
 		activeSpeech = undefined; replyController = undefined;
 		if (!disposed) {
@@ -341,7 +360,7 @@ async function recognize(voiceQuestion?: string) {
 				await refresh();
 				if (!unsaved) { liveTurnId = null; liveQuestion = ""; answer = ""; }
 			} catch (error) {
-				errorMessage = [errorMessage, `刷新记录失败：${String(error)}`].filter(Boolean).join(" ");
+				errorMessage = [errorMessage, `${t.refreshFailed}${String(error)}`].filter(Boolean).join(" ");
 			}
 			phase = "idle";
 		}
@@ -374,7 +393,7 @@ async function stop() {
 	stopRequested = true; phase = "stopping";
 	replyController?.abort();
 	try { await activeSpeech?.stop(); }
-	catch (error) { errorMessage = `停止失败：${String(error)}`; }
+	catch (error) { errorMessage = `${t.stopFailed}${String(error)}`; }
 }
 
 async function askai(request: ReturnType<typeof chatRequest>, signal: AbortSignal, onText: (text: string) => void) {
@@ -382,9 +401,9 @@ async function askai(request: ReturnType<typeof chatRequest>, signal: AbortSigna
 }
 
 function statusText(status: TurnStatus) {
-	return { pending: "未完成", complete: "", interrupted: "已中断", failed: "生成失败", truncated: "已达长度上限" }[status];
+	return t.turnStatus[status];
 }
-function dateLabel(time: number) { return new Date(time).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }); }
+function dateLabel(time: number) { return formatTimestamp(time, locale); }
 </script>
 
 <svelte:window onkeydown={event => { if (event.key === "Escape" && settingsOpen) settingsOpen = false; }} />
@@ -396,8 +415,8 @@ function dateLabel(time: number) { return new Date(time).toLocaleString("zh-CN",
 				<span class="brand-dot" aria-hidden="true"></span>
 				<h1>EchoChat</h1>
 			</div>
-			<button class="new-chat" onclick={newSession} disabled={locked || !snapshot}>＋ 新对话</button>
-			<nav aria-label="历史会话">
+			<button class="new-chat" onclick={newSession} disabled={locked || !snapshot}>{t.newChat}</button>
+			<nav aria-label={t.historyNav}>
 				{#each snapshot?.sessions ?? [] as session (session.id)}
 					<button
 						class="session-item"
@@ -417,17 +436,17 @@ function dateLabel(time: number) { return new Date(time).toLocaleString("zh-CN",
 				aria-controls="settings-panel"
 				onclick={toggleSettings}
 				disabled={locked}
-			>设置与记录保留</button>
+			>{t.settingsBtn}</button>
 		</aside>
 	{/if}
 
-	<section class="conversation" aria-label="当前对话">
+	<section class="conversation" aria-label={t.currentConversation}>
 		<header class="topbar">
 			<div class="topbar-left">
 				<button
 					class="icon-btn"
 					type="button"
-					aria-label={sidebarOpen ? "收起侧边栏" : "展开侧边栏"}
+					aria-label={sidebarOpen ? t.collapseSidebar : t.expandSidebar}
 					onclick={() => sidebarOpen = !sidebarOpen}
 				>
 					<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -437,15 +456,19 @@ function dateLabel(time: number) { return new Date(time).toLocaleString("zh-CN",
 				<h2 class="topbar-title">{activeTitle}</h2>
 			</div>
 			<div class="topbar-right">
-				<div class="mode-switch" role="group" aria-label="回复模式">
-					<button type="button" class:selected={replyMode === "voice"} disabled={locked} onclick={() => setReplyMode("voice")}>语音</button>
-					<button type="button" class:selected={replyMode === "text"} disabled={locked} onclick={() => setReplyMode("text")}>文字</button>
+				<div class="mode-switch" role="group" aria-label={t.replyModeGroup}>
+					<button type="button" class:selected={replyMode === "voice"} disabled={locked} onclick={() => setReplyMode("voice")}>{t.modeVoiceShort}</button>
+					<button type="button" class:selected={replyMode === "text"} disabled={locked} onclick={() => setReplyMode("text")}>{t.modeTextShort}</button>
+				</div>
+				<div class="mode-switch" role="group" aria-label={t.languageLabel}>
+					<button type="button" class:selected={locale === "zh"} onclick={() => setLocale("zh")}>中</button>
+					<button type="button" class:selected={locale === "en"} onclick={() => setLocale("en")}>EN</button>
 				</div>
 				<button
 					class="icon-btn"
 					class:active={settingsOpen}
 					type="button"
-					aria-label="记录保留设置"
+					aria-label={t.settingsAria}
 					aria-expanded={settingsOpen}
 					aria-controls="settings-panel"
 					disabled={locked}
@@ -463,38 +486,38 @@ function dateLabel(time: number) { return new Date(time).toLocaleString("zh-CN",
 			<div id="settings-panel" class="settings-panel">
 				<div class="settings-grid">
 					<label class="field">
-						<span>文字提问回复方式</span>
-						<select aria-label="文字提问回复方式" bind:value={replyMode} onchange={saveReplyPreference} disabled={locked}>
-							<option value="voice">简短语音</option>
-							<option value="text">详细文字 · 不朗读</option>
+						<span>{t.replyModeLabel}</span>
+						<select aria-label={t.replyModeLabel} bind:value={replyMode} onchange={saveReplyPreference} disabled={locked}>
+							<option value="voice">{t.replyModeVoice}</option>
+							<option value="text">{t.replyModeText}</option>
 						</select>
 					</label>
 					<label class="field">
-						<span>说完后停顿等待</span>
-						<select aria-label="说完后等待" bind:value={silenceMs} onchange={saveVoicePreference} disabled={locked}>
-							<option value={600}>0.6 秒 · 极速响应</option>
-							<option value={800}>0.8 秒 · 快速响应（推荐）</option>
-							<option value={1200}>1.2 秒 · 允许更长停顿</option>
+						<span>{t.pauseWaitLabel}</span>
+						<select aria-label={t.pauseWaitAria} bind:value={silenceMs} onchange={saveVoicePreference} disabled={locked}>
+							<option value={600}>{t.pause600}</option>
+							<option value={800}>{t.pause800}</option>
+							<option value={1200}>{t.pause1200}</option>
 						</select>
 					</label>
 				</div>
 
 				<form class="retention-form" onsubmit={event => { event.preventDefault(); void saveRetention(); }}>
 					<div class="retention-header">
-						<strong>记录滚动保留</strong>
+						<strong>{t.retentionHeading}</strong>
 						<div class="presets">
-							<button type="button" disabled={locked} onclick={() => { days = 3; hours = 0; minutes = 0; }}>3 天</button>
-							<button type="button" disabled={locked} onclick={() => { days = 0; hours = 3; minutes = 0; }}>3 小时</button>
-							<button type="button" disabled={locked} onclick={() => { days = 0; hours = 0; minutes = 3; }}>3 分钟</button>
+							<button type="button" disabled={locked} onclick={() => { days = 3; hours = 0; minutes = 0; }}>{t.preset3d}</button>
+							<button type="button" disabled={locked} onclick={() => { days = 0; hours = 3; minutes = 0; }}>{t.preset3h}</button>
+							<button type="button" disabled={locked} onclick={() => { days = 0; hours = 0; minutes = 3; }}>{t.preset3m}</button>
 						</div>
 					</div>
 					<div class="duration">
-						<label><input type="number" min="0" max="3650" step="1" bind:value={days} required disabled={locked} /><span>天</span></label>
-						<label><input type="number" min="0" max="23" step="1" bind:value={hours} required disabled={locked} /><span>小时</span></label>
-						<label><input type="number" min="0" max="59" step="1" bind:value={minutes} required disabled={locked} /><span>分钟</span></label>
-						<button class="btn-save" type="submit" disabled={locked}>保存并清理</button>
+						<label><input type="number" min="0" max="3650" step="1" bind:value={days} required disabled={locked} /><span>{t.unitDays}</span></label>
+						<label><input type="number" min="0" max="23" step="1" bind:value={hours} required disabled={locked} /><span>{t.unitHours}</span></label>
+						<label><input type="number" min="0" max="59" step="1" bind:value={minutes} required disabled={locked} /><span>{t.unitMinutes}</span></label>
+						<button class="btn-save" type="submit" disabled={locked}>{t.saveAndClean}</button>
 					</div>
-					<p class="settings-hint">按提问时间清理所有会话，过期后自动删除且无法恢复。</p>
+					<p class="settings-hint">{t.retentionHint}</p>
 				</form>
 			</div>
 		{/if}
@@ -502,13 +525,13 @@ function dateLabel(time: number) { return new Date(time).toLocaleString("zh-CN",
 		<div
 			class="messages"
 			role="log"
-			aria-label="聊天记录"
+			aria-label={t.chatLogAria}
 			bind:this={messagesElement}
 			onscroll={() => { if (messagesElement) followMessages = messagesElement.scrollHeight - messagesElement.scrollTop - messagesElement.clientHeight < 80; }}
 		>
 			<div class="messages-inner">
 				{#if hasOlder}
-					<button class="load-older" onclick={loadOlder} disabled={locked}>加载更早记录</button>
+					<button class="load-older" onclick={loadOlder} disabled={locked}>{t.loadOlder}</button>
 				{/if}
 				{#each visibleTurns as turn (turn.id)}
 					<article class="turn">
@@ -525,7 +548,7 @@ function dateLabel(time: number) { return new Date(time).toLocaleString("zh-CN",
 								<!-- eslint-disable-next-line svelte/no-at-html-tags -->
 								<div class="markdown">{@html renderMarkdown(turn.answer)}</div>
 							{:else}
-								<p>尚未收到回答</p>
+								<p>{t.noAnswerYet}</p>
 							{/if}
 						</div>
 					</article>
@@ -538,13 +561,13 @@ function dateLabel(time: number) { return new Date(time).toLocaleString("zh-CN",
 						<div class="bubble assistant live">
 							<div class="meta">
 								<span>EchoChat</span>
-								{#if unsaved}<span class="badge">待保存</span>{/if}
+								{#if unsaved}<span class="badge">{t.pendingSave}</span>{/if}
 							</div>
 							{#if answer}
 								<!-- eslint-disable-next-line svelte/no-at-html-tags -->
 								<div class="markdown">{@html renderMarkdown(answer)}</div>
 							{:else}
-								<p>正在思考…</p>
+								<p>{t.thinking}</p>
 							{/if}
 						</div>
 					</article>
@@ -557,10 +580,10 @@ function dateLabel(time: number) { return new Date(time).toLocaleString("zh-CN",
 								<line x1="12" y1="19" x2="12" y2="22" />
 							</svg>
 						</div>
-						<h3>随时开始本地语音对话</h3>
-						<p>完全离线运行，说完停顿自动回复并流式朗读。</p>
+						<h3>{t.emptyTitle}</h3>
+						<p>{t.emptyDesc}</p>
 						{#if !inCall}
-							<button class="btn-call empty-cta" type="button" onclick={startVoice} disabled={locked || !snapshot}>开始语音通话</button>
+							<button class="btn-call empty-cta" type="button" onclick={startVoice} disabled={locked || !snapshot}>{t.startVoiceCallCta}</button>
 						{/if}
 					</div>
 				{/if}
@@ -572,27 +595,27 @@ function dateLabel(time: number) { return new Date(time).toLocaleString("zh-CN",
 				{#if errorMessage}
 					<div class="banner error" role="alert">
 						<span>{errorMessage}</span>
-						<button type="button" class="banner-close" aria-label="关闭提示" onclick={() => errorMessage = ""}>×</button>
+						<button type="button" class="banner-close" aria-label={t.closeError} onclick={() => errorMessage = ""}>×</button>
 					</div>
 				{/if}
 				{#if notice}
 					<div class="banner notice" role="status">
 						<span>{notice}</span>
-						<button type="button" class="banner-close" aria-label="关闭通知" onclick={() => notice = ""}>×</button>
+						<button type="button" class="banner-close" aria-label={t.closeNotice} onclick={() => notice = ""}>×</button>
 					</div>
 				{/if}
 				{#if unsaved || (!snapshot && !databaseBusy)}
 					<div class="recovery-actions">
-						{#if unsaved}<button type="button" onclick={retrySave} disabled={databaseBusy || phase !== "idle"}>重试保存回答</button>{/if}
-						{#if !snapshot && !databaseBusy}<button type="button" onclick={() => databaseAction(refresh)}>重试加载记录</button>{/if}
+						{#if unsaved}<button type="button" onclick={retrySave} disabled={databaseBusy || phase !== "idle"}>{t.retrySave}</button>{/if}
+						{#if !snapshot && !databaseBusy}<button type="button" onclick={() => databaseAction(refresh)}>{t.retryLoad}</button>{/if}
 					</div>
 				{/if}
 
 				<form class="composer" class:in-call={inCall} onsubmit={event => { event.preventDefault(); void recognize(); }}>
 					<textarea
 						bind:value={content}
-						aria-label="输入你的问题"
-						placeholder={inCall ? "通话中，直接说话即可…" : "输入问题，或点击右侧开始语音通话…"}
+						aria-label={t.inputAria}
+						placeholder={inCall ? t.placeholderCall : t.placeholderIdle}
 						rows="2"
 						disabled={locked}
 						onkeydown={handleComposerKeydown}
@@ -606,14 +629,14 @@ function dateLabel(time: number) { return new Date(time).toLocaleString("zh-CN",
 						</p>
 						<div class="actions">
 							{#if phase !== "idle"}
-								<button class="btn-ghost" type="button" onclick={stop} disabled={phase === "stopping"}>停止</button>
+								<button class="btn-ghost" type="button" onclick={stop} disabled={phase === "stopping"}>{t.stopBtn}</button>
 							{/if}
 							{#if inCall}
-								<button class="btn-danger" type="button" onclick={endCall} disabled={voiceState.phase === "cancelling"}>结束通话</button>
+								<button class="btn-danger" type="button" onclick={endCall} disabled={voiceState.phase === "cancelling"}>{t.endCallBtn}</button>
 							{:else}
-								<button class="btn-call" type="button" onclick={startVoice} disabled={locked || !snapshot}>开始通话</button>
+								<button class="btn-call" type="button" onclick={startVoice} disabled={locked || !snapshot}>{t.startCallBtn}</button>
 							{/if}
-							<button class="btn-send" type="submit" disabled={locked || !snapshot || !content.trim()}>发送</button>
+							<button class="btn-send" type="submit" disabled={locked || !snapshot || !content.trim()}>{t.sendBtn}</button>
 						</div>
 					</div>
 				</form>
