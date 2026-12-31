@@ -759,8 +759,11 @@ mod tests {
         assert_eq!(session.append("文字"), Err("模型加载失败".into()));
     }
 
+    static TEST_SPEECH_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn stale_session_cannot_append_stop_or_clear_a_new_reply() {
+        let _guard = TEST_SPEECH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let old = Arc::new(SpeechSession::new(1001, SpeechEngine::Kokoro));
         let current = Arc::new(SpeechSession::new(1002, SpeechEngine::Kokoro));
         *SPEECH.lock().unwrap() = Some(current.clone());
@@ -788,6 +791,7 @@ mod tests {
 
     #[test]
     fn finished_uncollected_session_is_inactive_and_does_not_lock_out_new_sessions() {
+        let _guard = TEST_SPEECH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let finished = Arc::new(SpeechSession::new(2001, SpeechEngine::Qwen));
         finished.complete(Err("模拟异常退出".into()));
         *SPEECH.lock().unwrap() = Some(finished);
