@@ -11,14 +11,84 @@ use tauri::ipc::Channel;
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static ACTIVE: Mutex<Option<(usize, AbortHandle)>> = Mutex::new(None);
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
-const ENDPOINT: &str = "http://127.0.0.1:11434/api/chat";
+const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:11434/api/chat";
 
 #[derive(Clone, Serialize)]
 #[serde(tag = "event", content = "data", rename_all = "camelCase")]
 pub enum ChatEvent {
-    Chunk(Vec<u8>),
+    Text(String),
     Error(String),
     End,
+}
+
+fn resolve_endpoint(raw: Option<&str>) -> Result<String, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(DEFAULT_ENDPOINT.to_string());
+    };
+    let mut url = reqwest::Url::parse(raw)
+        .map_err(|e| format!("无效的 ECHOCHAT_OLLAMA_URL（{raw}）：{e}"))?;
+    if url.scheme() != "http" {
+        return Err("ECHOCHAT_OLLAMA_URL 仅支持本机 http 地址".into());
+    }
+    let is_loopback = matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+    );
+    if !is_loopback {
+        return Err("ECHOCHAT_OLLAMA_URL 仅允许本机回环地址（127.0.0.1 / localhost / ::1）".into());
+    }
+    if url.path().is_empty() || url.path() == "/" {
+        url.set_path("/api/chat");
+    }
+    Ok(url.into())
+}
+
+#[derive(Default)]
+struct Utf8StreamBuffer {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamBuffer {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        while !self.pending.is_empty() {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(error) => {
+                    let valid_up_to = error.valid_up_to();
+                    if valid_up_to > 0 {
+                        // Safety: guaranteed valid UTF-8 by Utf8Error::valid_up_to.
+                        out.push_str(
+                            std::str::from_utf8(&self.pending[..valid_up_to]).unwrap_or_default(),
+                        );
+                        self.pending.drain(..valid_up_to);
+                    }
+                    if let Some(bad_len) = error.error_len() {
+                        out.push('\u{FFFD}');
+                        self.pending.drain(..bad_len);
+                    } else {
+                        // Incomplete multi-byte sequence at chunk boundary; wait for next chunk.
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let tail = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        tail
+    }
 }
 
 fn client() -> Result<&'static reqwest::Client, String> {
@@ -61,6 +131,7 @@ async fn stream_reply(
         ));
     }
     let mut total = 0usize;
+    let mut decoder = Utf8StreamBuffer::default();
     while let Some(chunk) = response.chunk().await.map_err(|e| {
         if e.is_timeout() {
             "AI 回复等待超时，请重试".to_string()
@@ -72,7 +143,14 @@ async fn stream_reply(
         if total > 8 * 1024 * 1024 {
             return Err("AI 回复数据过多，请缩短问题后重试".into());
         }
-        emit(ChatEvent::Chunk(chunk.to_vec()))?;
+        let text = decoder.push(&chunk);
+        if !text.is_empty() {
+            emit(ChatEvent::Text(text))?;
+        }
+    }
+    let tail = decoder.finish();
+    if !tail.is_empty() {
+        emit(ChatEvent::Text(tail))?;
     }
     Ok(())
 }
@@ -82,6 +160,7 @@ pub fn start_chat(
     request: serde_json::Value,
     on_event: Channel<ChatEvent>,
 ) -> Result<usize, String> {
+    let endpoint = resolve_endpoint(std::env::var("ECHOCHAT_OLLAMA_URL").ok().as_deref())?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let (handle, registration) = AbortHandle::new_pair();
     {
@@ -93,7 +172,7 @@ pub fn start_chat(
     }
     tauri::async_runtime::spawn(async move {
         let result = Abortable::new(
-            stream_reply(ENDPOINT, request, |event| {
+            stream_reply(&endpoint, request, |event| {
                 on_event
                     .send(event)
                     .map_err(|_| "聊天界面已关闭".to_string())
@@ -208,16 +287,16 @@ mod tests {
             let (url, thread) = server(
                 "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"message\":{\"content\":\"你好\"}}\n{\"done\":true}\n",
             );
-            let mut bytes = Vec::new();
+            let mut body = String::new();
             stream_reply(&url, serde_json::json!({"stream":true}), |event| {
-                if let ChatEvent::Chunk(chunk) = event {
-                    bytes.extend(chunk);
+                if let ChatEvent::Text(text) = event {
+                    body.push_str(&text);
                 }
                 Ok(())
             })
             .await
             .unwrap();
-            assert!(String::from_utf8(bytes).unwrap().contains("你好"));
+            assert!(body.contains("你好"));
             thread.join().unwrap();
             let (url, thread) =
                 server("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
@@ -227,5 +306,32 @@ mod tests {
             assert!(error.contains("503"));
             thread.join().unwrap();
         });
+    }
+
+    #[test]
+    fn utf8_stream_buffer_handles_single_byte_boundaries_and_loopback_endpoint_validation() {
+        let mut decoder = Utf8StreamBuffer::default();
+        let original = "你好🙂EchoChat!";
+        let mut decoded = String::new();
+        for &byte in original.as_bytes() {
+            decoded.push_str(&decoder.push(&[byte]));
+        }
+        decoded.push_str(&decoder.finish());
+        assert_eq!(decoded, original);
+
+        assert_eq!(
+            resolve_endpoint(None).unwrap(),
+            "http://127.0.0.1:11434/api/chat"
+        );
+        assert_eq!(
+            resolve_endpoint(Some("http://localhost:11435")).unwrap(),
+            "http://localhost:11435/api/chat"
+        );
+        assert_eq!(
+            resolve_endpoint(Some("http://[::1]:11434/api/chat")).unwrap(),
+            "http://[::1]:11434/api/chat"
+        );
+        assert!(resolve_endpoint(Some("http://example.com/api/chat")).is_err());
+        assert!(resolve_endpoint(Some("https://127.0.0.1:11434/api/chat")).is_err());
     }
 }

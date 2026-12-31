@@ -53,3 +53,13 @@ test('already aborted requests never start native work', async () => {
     const body = nativeChatBody({}, controller.signal, () => assert.fail('unexpected invoke'), { onmessage() {} });
     await assert.rejects(readOllamaReply(body, () => {}), { name: 'AbortError' });
 });
+
+test('native transport accepts UTF-8 text IPC events directly', async () => {
+    const h = setup(); let text = '';
+    const result = readOllamaReply(h.body, value => text += value);
+    h.channel.onmessage({ event: 'text', data: '{"message":{"content":"流畅"}}\n' });
+    h.channel.onmessage({ event: 'text', data: '{"done":true,"eval_count":5}\n' });
+    h.channel.onmessage({ event: 'end' });
+    assert.equal((await result).timing.outputTokens, 5);
+    assert.equal(text, '流畅');
+});

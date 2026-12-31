@@ -1,6 +1,11 @@
 type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
-export type ChatEvent = { event: "chunk"; data: number[] } | { event: "error"; data: string } | { event: "end" };
+export type ChatEvent =
+    | { event: "text"; data: string }
+    | { event: "chunk"; data: number[] }
+    | { event: "error"; data: string }
+    | { event: "end" };
 type EventChannel = { onmessage: (event: ChatEvent) => void };
+const encoder = new TextEncoder();
 
 /** Preserve byte boundaries for the existing NDJSON/UTF-8 streaming parser. */
 export function nativeChatBody(request: unknown, signal: AbortSignal, invoke: Invoke, channel: EventChannel) {
@@ -22,7 +27,8 @@ export function nativeChatBody(request: unknown, signal: AbortSignal, invoke: In
             signal.addEventListener("abort", abort, { once: true });
             channel.onmessage = event => {
                 if (closed) return;
-                if (event.event === "chunk") sink.enqueue(new Uint8Array(event.data));
+                if (event.event === "text") sink.enqueue(encoder.encode(event.data));
+                else if (event.event === "chunk") sink.enqueue(new Uint8Array(event.data));
                 else {
                     detach();
                     if (event.event === "error") sink.error(new Error(event.data));

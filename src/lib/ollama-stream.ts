@@ -6,6 +6,7 @@ class AnswerText {
     private readonly tags = ["<think>", "</think>", "<analysis>", "</analysis>"];
 
     push(text: string): string {
+        if (this.depth === 0 && !this.pending && !text.includes("<")) return text;
         let answer = "";
         for (const character of text) {
             this.pending += character;
@@ -55,7 +56,18 @@ export async function readOllamaReply(
 
     function consume(line: string) {
         if (!line.trim()) return;
-        const data = JSON.parse(line);
+        let data: {
+            error?: unknown;
+            message?: { content?: unknown };
+            done?: boolean;
+            done_reason?: unknown;
+            [key: string]: unknown;
+        };
+        try {
+            data = JSON.parse(line);
+        } catch {
+            throw new Error("AI 返回了无法解析的数据，请重试");
+        }
         if (data.error) throw new Error(String(data.error));
         // thinking/reasoning 等独立字段不进入回答，也不进入 TTS。
         if (typeof data.message?.content === "string") {

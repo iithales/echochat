@@ -119,3 +119,10 @@ test("reports length-limited replies so they are not remembered as complete answ
     )), () => {});
     assert.equal(result.truncated, true);
 });
+
+test("reports malformed NDJSON lines with a clear transport error", async () => {
+    await assert.rejects(
+        readOllamaReply(stream(new TextEncoder().encode("{not-valid-json\n")), () => {}),
+        /无法解析/,
+    );
+});
