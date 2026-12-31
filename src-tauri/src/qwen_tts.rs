@@ -235,8 +235,22 @@ impl Worker {
     }
 }
 
+pub(crate) fn normalize_lang(lang: Option<&str>) -> &'static str {
+    match lang.map(str::trim) {
+        Some(value) if value.eq_ignore_ascii_case("en") || value.eq_ignore_ascii_case("english") => {
+            "English"
+        }
+        _ => "Chinese",
+    }
+}
+
+fn request_payload(id: u64, text: &str, lang: &str) -> serde_json::Value {
+    serde_json::json!({"id": id, "text": text, "lang": normalize_lang(Some(lang))})
+}
+
 fn request(
     text: Option<&str>,
+    lang: &str,
     cancelled: impl Fn() -> bool,
     mut on_audio: impl FnMut(&[f32]),
     mut on_stage: impl FnMut(crate::recognition::SpeechStage),
@@ -285,7 +299,7 @@ fn request(
         let worker = slot.as_mut().unwrap();
         let id = worker.next_request_id;
         worker.next_request_id = id.checked_add(1).ok_or("语音请求编号已耗尽")?;
-        writeln!(worker.input, "{}", serde_json::json!({"id": id, "text": text}))
+        writeln!(worker.input, "{}", request_payload(id, text, lang))
             .and_then(|_| worker.input.flush())
             .map_err(|e| format!("无法发送朗读文字：{e}"))?;
         loop {
@@ -318,7 +332,7 @@ pub(crate) fn prepare(
     cancelled: impl Fn() -> bool,
     on_stage: impl FnMut(crate::recognition::SpeechStage),
 ) -> Result<(), String> {
-    request(None, cancelled, |_| {}, on_stage)
+    request(None, "Chinese", cancelled, |_| {}, on_stage)
 }
 
 fn retention_seconds(configured: Option<&str>, available: Option<u64>) -> u64 {
@@ -373,8 +387,19 @@ pub(crate) fn generate(
     generate_with_status(text, cancelled, on_audio, |_| {})
 }
 
+#[cfg(test)]
 pub(crate) fn generate_with_status(
     text: &str,
+    cancelled: impl Fn() -> bool,
+    on_audio: impl FnMut(&[f32]),
+    on_stage: impl FnMut(crate::recognition::SpeechStage),
+) -> Result<(), String> {
+    generate_with_status_and_lang(text, None, cancelled, on_audio, on_stage)
+}
+
+pub(crate) fn generate_with_status_and_lang(
+    text: &str,
+    lang: Option<&str>,
     cancelled: impl Fn() -> bool,
     on_audio: impl FnMut(&[f32]),
     on_stage: impl FnMut(crate::recognition::SpeechStage),
@@ -384,12 +409,28 @@ pub(crate) fn generate_with_status(
     if text.len() > 1800 {
         return Err("回复超过单次连续朗读的长度限制，完整文字仍保留在页面上。".into());
     }
-    request(Some(text), cancelled, on_audio, on_stage)
+    request(Some(text), normalize_lang(lang), cancelled, on_audio, on_stage)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_worker_language_and_serializes_payload() {
+        assert_eq!(normalize_lang(None), "Chinese");
+        assert_eq!(normalize_lang(Some("zh")), "Chinese");
+        assert_eq!(normalize_lang(Some("en")), "English");
+        assert_eq!(normalize_lang(Some("English")), "English");
+        assert_eq!(
+            request_payload(7, "Hello there.", "en"),
+            serde_json::json!({"id": 7, "text": "Hello there.", "lang": "English"})
+        );
+        assert_eq!(
+            request_payload(8, "你好。", "zh"),
+            serde_json::json!({"id": 8, "text": "你好。", "lang": "Chinese"})
+        );
+    }
 
     #[test]
     fn idle_retention_balances_reuse_and_memory_pressure() {

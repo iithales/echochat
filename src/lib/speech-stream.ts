@@ -23,7 +23,13 @@ export class SpeechStream {
     private channel: SpeechEvents["channel"] | undefined;
     error: unknown;
 
-    constructor(invoke: Invoke, onError: (error: unknown) => void, engine?: "kokoro" | "qwen", events?: SpeechEvents) {
+    constructor(
+        invoke: Invoke,
+        onError: (error: unknown) => void,
+        engine?: "kokoro" | "qwen",
+        events?: SpeechEvents,
+        lang?: "zh" | "en",
+    ) {
         this.invoke = invoke;
         this.onError = onError;
         if (events) {
@@ -33,9 +39,13 @@ export class SpeechStream {
                 if (!this.stopped && !this.eventsClosed) events.onStage(stage);
             };
         }
+        const startArgs = {
+            ...(engine ? { engine } : {}),
+            ...(lang ? { lang } : {}),
+        };
         this.started = events
-            ? invoke<number>("start_speech_with_events", { engine, onEvent: events.channel })
-            : invoke<number>("start_speech", engine ? { engine } : undefined);
+            ? invoke<number>("start_speech_with_events", { engine, ...(lang ? { lang } : {}), onEvent: events.channel })
+            : invoke<number>("start_speech", Object.keys(startArgs).length ? startArgs : undefined);
         // 立即处理启动失败，即使 AI 暂时还没输出文字也不会丢失异常。
         void this.started.catch(error => this.fail(error));
     }

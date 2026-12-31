@@ -195,3 +195,22 @@ test("finish after stop ignores rejected startup and detaches channel listener",
     channel.onmessage("playing");
     assert.deepEqual(stages, []);
 });
+
+test("forwards optional language locale to start_speech_with_events", async () => {
+    const calls = [];
+    const channel = { onmessage() {} };
+    const speech = new SpeechStream(
+        async (command, args) => {
+            calls.push({ command, args });
+            if (command === "start_speech_with_events") return 21;
+        },
+        error => assert.fail(String(error)),
+        "qwen",
+        { channel, onStage: () => {} },
+        "en",
+    );
+    await speech.stop();
+    assert.equal(calls[0].command, "start_speech_with_events");
+    assert.equal(calls[0].args.engine, "qwen");
+    assert.equal(calls[0].args.lang, "en");
+});

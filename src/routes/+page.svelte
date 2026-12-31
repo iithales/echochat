@@ -264,7 +264,7 @@ async function recognize(voiceQuestion?: string) {
         speech = new SpeechStream(invoke, () => {}, "qwen", {
             channel: new Channel<SpeechStage>(),
             onStage: stage => { if (!stopRequested) speechStage = stage; },
-        });
+        }, locale);
         activeSpeech = speech;
     }
 	let turn: ChatTurn | undefined;

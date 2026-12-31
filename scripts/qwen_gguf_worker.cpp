@@ -64,6 +64,7 @@ struct RequestState {
     std::atomic<bool> cancelled{false};
     uint64_t id = 0;
     std::string text;
+    std::string lang = "Chinese";
     bool stopping = false;
 };
 
@@ -201,15 +202,17 @@ int main(int argc, char **argv) {
             request.changed.wait(lock, [&] { return request.stopping || request.id != 0; });
             if (request.stopping) break;
             std::string text = std::move(request.text);
+            std::string lang = std::move(request.lang);
             lock.unlock();
 
             qt_tts_params params;
             qt_tts_default_params(&params);
             params.text = text.c_str();
-            params.lang = "Chinese";
+            params.lang = lang.c_str();
             params.speaker = argv[2];
-            // One complete reply uses one acoustic sequence and one style.
-            params.instruct = "语气平稳，音高和语速保持一致。";
+            params.instruct = (lang == "English")
+                ? "Speak in a calm, steady tone with consistent pitch and natural pace."
+                : "语气平稳，音高和语速保持一致。";
             params.seed = 42;
             params.temperature = 0.7f;
             params.subtalker_temperature = 0.7f;
@@ -275,12 +278,17 @@ int main(int argc, char **argv) {
             yyjson_doc_free(doc);
             continue;
         }
+        const char *raw_lang = yyjson_get_str(yyjson_obj_get(root, "lang"));
+        const char *req_lang = (raw_lang && std::strcmp(raw_lang, "English") == 0)
+            ? "English"
+            : "Chinese";
         {
             std::unique_lock<std::mutex> lock(request.mutex);
             // done may have reached the parent just before the compute thread
             // clears id; wait for that cleanup instead of rejecting the reply.
             request.changed.wait(lock, [&] { return request.id == 0; });
             request.text = text;
+            request.lang = req_lang;
             request.id = yyjson_get_uint(id_value);
             request.cancelled.store(false);
             request.changed.notify_all();

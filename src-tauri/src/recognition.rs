@@ -93,6 +93,7 @@ pub enum SpeechStage {
 struct SpeechSession {
     id: usize,
     engine: SpeechEngine,
+    lang: &'static str,
     state: Mutex<SpeechState>,
     changed: Condvar,
     created: Instant,
@@ -100,10 +101,16 @@ struct SpeechSession {
 }
 
 impl SpeechSession {
+    #[cfg(test)]
     fn new(id: usize, engine: SpeechEngine) -> Self {
+        Self::with_lang(id, engine, None)
+    }
+
+    fn with_lang(id: usize, engine: SpeechEngine, lang: Option<&str>) -> Self {
         Self {
             id,
             engine,
+            lang: crate::qwen_tts::normalize_lang(lang),
             state: Mutex::new(SpeechState {
                 text: SpeechText::default(),
                 input_finished: false,
@@ -263,20 +270,22 @@ async fn wait_for_speech(session: Arc<SpeechSession>) -> Result<(), String> {
 
 // 只创建会话，耗时的模型/设备准备立即交给后台，与 AI 请求同时进行。
 #[tauri::command]
-pub fn start_speech(engine: Option<SpeechEngine>) -> Result<usize, String> {
-    start_session(engine, None)
+pub fn start_speech(engine: Option<SpeechEngine>, lang: Option<String>) -> Result<usize, String> {
+    start_session(engine, lang, None)
 }
 
 #[tauri::command]
 pub fn start_speech_with_events(
     engine: Option<SpeechEngine>,
+    lang: Option<String>,
     on_event: tauri::ipc::Channel<SpeechStage>,
 ) -> Result<usize, String> {
-    start_session(engine, Some(on_event))
+    start_session(engine, lang, Some(on_event))
 }
 
 fn start_session(
     engine: Option<SpeechEngine>,
+    lang: Option<String>,
     on_event: Option<tauri::ipc::Channel<SpeechStage>>,
 ) -> Result<usize, String> {
     let session = {
@@ -284,9 +293,10 @@ fn start_session(
         if active.as_ref().is_some_and(|s| !s.is_finished()) {
             return Err("正在朗读，请等待结束或停止当前朗读".into());
         }
-        let mut session = SpeechSession::new(
+        let mut session = SpeechSession::with_lang(
             NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             engine.unwrap_or_else(default_speech_engine),
+            lang.as_deref(),
         );
         session.on_event = on_event;
         let session = Arc::new(session);
@@ -354,7 +364,7 @@ pub async fn synthesize_speech(text: String) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err("要朗读的文字不能为空".into());
     }
-    let session_id = start_speech(None)?;
+    let session_id = start_speech(None, None)?;
     if let Err(error) = append_speech(session_id, text) {
         let _ = stop_speech(session_id).await;
         return Err(error);
@@ -467,8 +477,9 @@ fn synthesize_and_play(session: Arc<SpeechSession>) -> Result<(), String> {
             let mut starved = false;
             let mut segment_started = false;
             let mut mid_segment_starved = false;
-            let result = crate::qwen_tts::generate_with_status(
+            let result = crate::qwen_tts::generate_with_status_and_lang(
                 &chunk,
+                Some(session.lang),
                 || session.cancelled() || output.failed(),
                 |samples| {
                     if first_pcm {
