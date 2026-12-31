@@ -395,10 +395,10 @@ pub fn start_cleanup(state: &ChatState) {
             let Some(store) = weak.upgrade() else {
                 break;
             };
-            if let Ok(mut store) = store.lock() {
-                if let Err(error) = store.prune(now_ms()) {
-                    eprintln!("{error}");
-                }
+            if let Ok(mut store) = store.lock()
+                && let Err(error) = store.prune(now_ms())
+            {
+                eprintln!("{error}");
             }
         }
     });

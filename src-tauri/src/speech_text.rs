@@ -176,11 +176,11 @@ mod tests {
         let mut opening = None;
         for c in original.chars() {
             text.push(&c.to_string()).unwrap();
-            if opening.is_none() {
-                if let Some(chunk) = text.take_opening(false, false) {
-                    spoken.push_str(&chunk);
-                    opening = Some(chunk);
-                }
+            if opening.is_none()
+                && let Some(chunk) = text.take_opening(false, false)
+            {
+                spoken.push_str(&chunk);
+                opening = Some(chunk);
             }
         }
         assert_eq!(opening.as_deref(), Some("我们可以这样做，"));

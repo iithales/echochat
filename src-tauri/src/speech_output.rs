@@ -34,18 +34,18 @@ impl SpeechOutput {
             // Preserve Rodio's fallback to other usable outputs. Each attempt
             // gets its own error flag so a rejected stream cannot poison one
             // that opened successfully.
-            if opened.is_err() {
-                if let Ok(devices) = host.output_devices() {
-                    for device in devices {
-                        let usable = device.description().is_ok_and(|description| {
-                            description.driver().is_some_and(|driver| driver != "null")
-                        });
-                        if usable {
-                            if let Ok(device) = open_device(device, default_id.clone()) {
-                                opened = Ok(device);
-                                break;
-                            }
-                        }
+            if opened.is_err()
+                && let Ok(devices) = host.output_devices()
+            {
+                for device in devices {
+                    let usable = device.description().is_ok_and(|description| {
+                        description.driver().is_none_or(|driver| driver != "null")
+                    });
+                    if usable
+                        && let Ok(device) = open_device(device, default_id.clone())
+                    {
+                        opened = Ok(device);
+                        break;
                     }
                 }
             }

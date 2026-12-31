@@ -117,8 +117,10 @@ fn read_frame(reader: &mut impl BufRead) -> Result<Frame, String> {
         .read_exact(&mut bytes)
         .map_err(|e| format!("Qwen3-TTS 音频中断：{e}"))?;
     let samples: Vec<f32> = bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| f32::from_le_bytes(b))
         .collect();
     if !samples.iter().all(|s| s.is_finite()) {
         return Err("Qwen3-TTS 返回非有限音频采样".into());
@@ -253,15 +255,14 @@ fn request(
     let worker_wait = requested.elapsed();
     let mut retained_after_cancel = false;
     let result = (|| {
-        if let Some(worker) = slot.as_mut() {
-            if worker
+        if let Some(worker) = slot.as_mut()
+            && worker
                 .child
                 .try_wait()
                 .map_err(|e| format!("无法检查语音进程：{e}"))?
                 .is_some()
-            {
-                *slot = None;
-            }
+        {
+            *slot = None;
         }
         if slot.is_none() {
             let loading = Instant::now();

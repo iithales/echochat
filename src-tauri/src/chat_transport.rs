@@ -203,10 +203,10 @@ pub fn start_chat(
 #[tauri::command]
 pub fn cancel_chat(request_id: usize) {
     let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-    if active.as_ref().is_some_and(|(id, _)| *id == request_id) {
-        if let Some((_, handle)) = active.take() {
-            handle.abort();
-        }
+    if active.as_ref().is_some_and(|(id, _)| *id == request_id)
+        && let Some((_, handle)) = active.take()
+    {
+        handle.abort();
     }
 }
 

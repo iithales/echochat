@@ -225,10 +225,10 @@ fn remembered_pacing(key: &PacingKey) -> SpeechPacing {
 
 fn remember_pacing(key: &PacingKey, pacing: SpeechPacing) {
     let mut memory = PACING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((current, previous)) = memory.as_mut() {
-        if current == key {
-            *previous = pacing;
-        }
+    if let Some((current, previous)) = memory.as_mut()
+        && current == key
+    {
+        *previous = pacing;
     }
 }
 

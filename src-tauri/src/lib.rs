@@ -1,9 +1,3 @@
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
-}
-
 mod qwen_tts;
 mod chat_transport;
 mod chat_store;
@@ -49,7 +43,6 @@ pub fn run() {
             chat_older_turns,
             chat_begin_turn,
             chat_finish_turn,
-            greet,
             start_recording,
             recording_status,
             cancel_recording,

@@ -17,13 +17,6 @@ export default defineConfig(() => ({
     port: 1420,
     strictPort: true,
     host: host || "127.0.0.1",
-    proxy: {
-      "/ollama": {
-        target: "http://127.0.0.1:11434",
-        changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/ollama/, ""),
-      },
-    },
     hmr: host
       ? {
           protocol: "ws",
